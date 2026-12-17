@@ -1,242 +1,3548 @@
---// Services
-local Players        = game:GetService("Players")
-local RunService     = game:GetService("RunService")
-local UserInput      = game:GetService("UserInputService")
+-- Precision Lock + ESP
+-- Runtime-only LocalScript: StarterPlayer > StarterPlayerScripts
+-- No server scripts, remotes, executor APIs, or network requests.
+-- Only replicated characters and geometry are available to this client.
 
---// Variables
-local localPlayer    = Players.LocalPlayer
-local camera         = workspace.CurrentCamera
-local aimbotEnabled  = false
-local aimConnection  = nil
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local Teams = game:GetService("Teams")
+local Workspace = game:GetService("Workspace")
 
---// Create ScreenGui
-local screenGui = Instance.new("ScreenGui")
-screenGui.Name = "AdminAimbotGUI"
-screenGui.ResetOnSpawn = false
-screenGui.Parent = localPlayer:WaitForChild("PlayerGui")
+local LocalPlayer = Players.LocalPlayer
+if not RunService:IsClient() or not LocalPlayer then return end
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
---// Main Frame
-local mainFrame = Instance.new("Frame")
-mainFrame.Name = "MainFrame"
-mainFrame.Size = UDim2.new(0, 300, 0, 100)
-mainFrame.Position = UDim2.new(0.4, 0, 0.3, 0)
-mainFrame.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
-mainFrame.BorderSizePixel = 0
-mainFrame.Parent = screenGui
+for _, name in ipairs({
+	"PrecisionSuiteUI",
+	"RenewedLockonGUI",
+	"HighlightManagerUI",
+	}) do
+	local old = PlayerGui:FindFirstChild(name)
+	if old then
+		local event = old:FindFirstChild("Cleanup")
+		if event and event:IsA("BindableEvent") then
+			event:Fire()
+		end
+		old:Destroy()
+	end
+end
 
---// Title Bar for Drag, Minimize, Close
-local titleBar = Instance.new("Frame")
-titleBar.Name = "TitleBar"
-titleBar.Size = UDim2.new(1, 0, 0, 24)
-titleBar.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
-titleBar.Parent = mainFrame
+local WHITE = Color3.new(1, 1, 1)
+local BLACK = Color3.new(0, 0, 0)
+local YELLOW = Color3.fromRGB(255, 255, 0)
 
--- Drag logic
+local C = {
+	bg = Color3.fromRGB(17, 21, 29),
+	card = Color3.fromRGB(25, 32, 43),
+	button = Color3.fromRGB(39, 49, 65),
+	edge = Color3.fromRGB(60, 78, 96),
+	text = Color3.fromRGB(237, 242, 249),
+	muted = Color3.fromRGB(153, 171, 192),
+	blue = Color3.fromRGB(81, 185, 248),
+	green = Color3.fromRGB(106, 235, 173),
+	on = Color3.fromRGB(29, 77, 69),
+	red = Color3.fromRGB(143, 56, 66),
+}
+
+local stopped = false
+local connections = {}
+local cleanupTasks = {}
+local painters = {}
+local dialogConnections = {}
+
+local Aim, UI, Exposure = {}, {}, {}
+
+local state = {
+	device = nil,
+	minimized = false,
+	tab = "Aim",
+	precision = false,
+
+	manual = false,
+	auto = false,
+	armed = false,
+	hardLocked = false,
+	autoPredict = false,
+
+	lead = 0.100,
+	savedLead = 0.100,
+	radius = 100,
+	escapeStrength = 1.0,
+	fpsOverride = false,
+	distanceMinimize = false,
+
+	targetTeams = false,
+	targetAll = true,
+	targetNPCs = false,
+	equippedOnly = false,
+	snap = false,
+
+	circleColor = C.blue,
+	circleExposedColor = C.green,
+	circleThickness = 1.5,
+	circleTransparency = 0.30,
+
+	aimPart = "Torso",
+	autoPart = false,
+	allowCovered = false,
+	whitelist = false,
+
+	teamChoices = {},
+	target = nil,
+	hovered = nil,
+	anchor = nil,
+	selectPress = nil,
+
+	freeZoom = false,
+	zoomRate = 12,
+	selectKey = Enum.KeyCode.E,
+	zoomKey = Enum.KeyCode.F,
+	capture = nil,
+	focused = true,
+}
+
+local esp = {
+	team = false,
+	hideTeam = false,
+	all = false,
+	specific = false,
+}
+
+local function connect(signal, callback)
+	local connection = signal:Connect(callback)
+	table.insert(connections, connection)
+	return connection
+end
+
+local function dialogConnect(signal, callback)
+	local connection = signal:Connect(callback)
+	table.insert(dialogConnections, connection)
+	return connection
+end
+
+local function assign(object, property, value)
+	if object[property] ~= value then
+		object[property] = value
+	end
+end
+
+local function setAttribute(object, property, value)
+	if object:GetAttribute(property) ~= value then
+		object:SetAttribute(property, value)
+	end
+end
+
+local function make(className, properties, parent)
+	local object = Instance.new(className)
+	for key, value in pairs(properties) do
+		object[key] = value
+	end
+	object.Parent = parent
+	return object
+end
+
+local function round(parent, radius)
+	return make("UICorner", {
+		CornerRadius = UDim.new(0, radius or 8),
+	}, parent)
+end
+
+local function stroke(parent, color, thickness)
+	return make("UIStroke", {
+		Color = color or C.edge,
+		Thickness = thickness or 1,
+	}, parent)
+end
+
+local function label(parent, text, size, position, textSize, color)
+	return make("TextLabel", {
+		Size = size,
+		Position = position or UDim2.new(),
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = color or C.text,
+		Font = Enum.Font.Gotham,
+		TextSize = textSize or 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, parent)
+end
+
+local function button(parent, name, text, size, position)
+	local result = make("TextButton", {
+		Name = name,
+		Size = size,
+		Position = position or UDim2.new(),
+		BackgroundColor3 = C.button,
+		BorderSizePixel = 0,
+		Text = text,
+		TextColor3 = C.text,
+		Font = Enum.Font.GothamSemibold,
+		TextSize = 12,
+		AutoButtonColor = true,
+	}, parent)
+	round(result, 7)
+	return result
+end
+
+local function parseNames(text)
+	local result = {}
+	for entry in text:gmatch("[^,]+") do
+		local name = entry:match("^%s*(.-)%s*$"):gsub("^@", ""):lower()
+		if name ~= "" then
+			table.insert(result, name)
+		end
+	end
+	return result
+end
+
+local function partNamed(character, name)
+	local part = character and character:FindFirstChild(name)
+	return part and part:IsA("BasePart") and part or nil
+end
+
+local function positionPart(character)
+	return partNamed(character, "HumanoidRootPart")
+		or partNamed(character, "UpperTorso")
+		or partNamed(character, "Torso")
+		or partNamed(character, "Head")
+end
+
+-- Shared visibility cache.
+-- Background checks sample six representative body points.
+-- Detailed aim-part checks only run for acquisition candidates.
+
+local exposureCache = setmetatable({}, { __mode = "k" })
+
+function Exposure.invalidateAll() table.clear(exposureCache) end
+
+function Exposure.forget(character)
+	if character then
+		exposureCache[character] = nil
+	end
+end
+
+local offsets = {
+	Vector3.zero,
+	Vector3.new(0.36, 0, 0),
+	Vector3.new(-0.36, 0, 0),
+	Vector3.new(0, 0.36, 0),
+	Vector3.new(0, -0.36, 0),
+}
+
+local bodyNames = {
+	"UpperTorso", "Torso", "LowerTorso", "Head",
+	"LeftUpperArm", "RightUpperArm",
+	"LeftLowerArm", "RightLowerArm",
+	"LeftHand", "RightHand",
+	"Left Arm", "Right Arm",
+	"LeftUpperLeg", "RightUpperLeg",
+	"LeftLowerLeg", "RightLowerLeg",
+	"LeftFoot", "RightFoot",
+	"Left Leg", "Right Leg",
+}
+
+local originCharacter, originHumanoid, originPart, originFPS
+
+function Exposure.origin()
+	local character = LocalPlayer.Character
+	if not character or not character:IsDescendantOf(Workspace) then
+		return nil
+	end
+
+	if character ~= originCharacter
+        or originFPS ~= state.fpsOverride
+		or not originPart or not originPart.Parent
+		or not originHumanoid or not originHumanoid.Parent then
+
+		originCharacter = character
+        originFPS = state.fpsOverride
+		originHumanoid = character:FindFirstChildOfClass("Humanoid")
+		originPart = (state.fpsOverride and partNamed(character,"Head")) or partNamed(character, "UpperTorso")
+			or partNamed(character, "Torso")
+			or positionPart(character)
+	end
+
+	return originHumanoid
+		and originHumanoid.Health > 0
+		and originPart
+		and originPart.Position
+		or nil
+end
+
+local function context(character)
+	local now = os.clock()
+	local data = exposureCache[character]
+
+	if not data then
+		data = {}
+		exposureCache[character] = data
+	end
+
+	if not data.params
+		or now >= data.rebuildAt
+		or data.own ~= LocalPlayer.Character
+		or data.camera ~= Workspace.CurrentCamera then
+
+		data.params = data.params or RaycastParams.new()
+		data.params.FilterType = Enum.RaycastFilterType.Exclude
+		data.params.RespectCanCollide = false
+		data.params.IgnoreWater = false
+		data.exclude = {}
+
+		data.own = LocalPlayer.Character
+		data.camera = Workspace.CurrentCamera
+
+		if data.own then
+			table.insert(data.exclude, data.own)
+		end
+		if data.camera then
+			table.insert(data.exclude, data.camera)
+		end
+
+		for _, child in ipairs(character:GetChildren()) do
+			if child:IsA("Accessory")
+				or (child:IsA("BasePart") and child.Transparency >= 0.99) then
+				table.insert(data.exclude, child)
+			end
+		end
+
+		data.baseCount = #data.exclude
+		data.params.FilterDescendantsInstances = data.exclude
+		data.rebuildAt = now + 0.75
+	end
+
+	return data
+end
+
+function Exposure.ray(part, point, origin)
+	if not origin or not part or not part:IsDescendantOf(Workspace) then
+		return nil
+	end
+
+	local delta = point - origin
+	if delta.Magnitude > 15000 then return nil end
+	if delta.Magnitude < 0.001 then return point end
+
+	local data = context(part.Parent)
+
+	if #data.exclude > data.baseCount then
+		while #data.exclude > data.baseCount do
+			table.remove(data.exclude)
+		end
+		data.params.FilterDescendantsInstances = data.exclude
+	end
+
+	for _ = 1, 4 do
+		local hit = Workspace:Raycast(origin, delta, data.params)
+
+		if not hit then return point end
+		if hit.Instance == part then return hit.Position end
+
+		local accessory = hit.Instance:FindFirstAncestorOfClass("Accessory")
+		local transparent = hit.Instance:IsA("BasePart")
+			and hit.Instance.Transparency >= 0.99
+
+		if accessory then
+			table.insert(data.exclude, accessory)
+		elseif transparent
+			and (hit.Instance.Parent == part.Parent or not hit.Instance.CanCollide) then
+			table.insert(data.exclude, hit.Instance)
+		else
+			return nil
+		end
+
+		data.params.FilterDescendantsInstances = data.exclude
+	end
+
+	return nil
+end
+
+function Exposure.part(part, origin)
+	if not part or part.Transparency >= 0.99 then return nil end
+
+	for _, offset in ipairs(offsets) do
+		local point = part.CFrame:PointToWorldSpace(offset * part.Size)
+		local hit = Exposure.ray(part, point, origin)
+
+		if hit then
+			return hit, part.CFrame:PointToObjectSpace(hit)
+		end
+	end
+
+	return nil
+end
+
+function Exposure.choose(character, automatic)
+	local origin = Exposure.origin()
+	if not origin then return nil end
+
+	local chosen, point, offset
+
+	if automatic then
+		for _, name in ipairs(bodyNames) do
+			local part = partNamed(character, name)
+            -- FPS override checks a clear head first, then all torso/limb samples.
+            if state.fpsOverride and name=="UpperTorso" then
+                local head=partNamed(character,"Head")
+                point,offset=Exposure.part(head,origin)
+                if point then chosen=head; break end
+            end
+			point, offset = Exposure.part(part, origin)
+
+			if point then
+				chosen = part
+				break
+			end
+		end
+	else
+		chosen = state.aimPart == "Head" and partNamed(character, "Head")
+			or (
+				state.aimPart == "Torso"
+				and (
+					partNamed(character, "UpperTorso")
+					or partNamed(character, "Torso")
+				)
+			)
+
+		chosen = chosen or positionPart(character)
+		point, offset = Exposure.part(chosen, origin)
+		if not point then chosen = nil end
+	end
+
+	if chosen then
+		context(character).fineAt = os.clock()
+	end
+
+	return chosen, point, offset
+end
+
+function Exposure.fraction(character)
+	local origin = Exposure.origin()
+	if not origin then return 0 end
+
+	local data = context(character)
+	local now = os.clock()
+
+	if not data.checkedAt or now - data.checkedAt >= 0.20 then
+		local samples = {
+			partNamed(character, "Head"),
+			partNamed(character, "UpperTorso") or partNamed(character, "Torso"),
+			partNamed(character, "LeftUpperArm") or partNamed(character, "Left Arm"),
+			partNamed(character, "RightUpperArm") or partNamed(character, "Right Arm"),
+			partNamed(character, "LeftUpperLeg") or partNamed(character, "Left Leg"),
+			partNamed(character, "RightUpperLeg") or partNamed(character, "Right Leg"),
+		}
+
+		local total, clear = 0, 0
+
+		for index = 1, 6 do
+			local part = samples[index]
+			if part and part.Transparency < 0.99 then
+				total += 1
+				if Exposure.ray(part, part.Position, origin) then
+					clear += 1
+				end
+			end
+		end
+
+		data.fraction = total > 0 and clear / total or 0
+		data.checkedAt = now
+	end
+
+	-- Precise checks can find exposed edges missed by center samples.
+	if data.fineAt and now - data.fineAt < 0.15 then
+		return math.max(data.fraction, 0.5)
+	end
+
+	return data.fraction
+end
+
+-- Main window.
+
+local screenGui = make("ScreenGui", {
+	Name = "PrecisionSuiteUI",
+	ResetOnSpawn = false,
+	IgnoreGuiInset = true,
+	ScreenInsets = Enum.ScreenInsets.None,
+	DisplayOrder = 10000,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, PlayerGui)
+
+local cleanupEvent = make("BindableEvent", {
+	Name = "Cleanup",
+}, screenGui)
+
+local effectsFolder = make("Folder", {
+	Name = "LocalPrecisionEffects",
+}, Workspace)
+
+local main = make("Frame", {
+	Name = "Window",
+	Size = UDim2.fromOffset(560, 340),
+	BackgroundColor3 = C.bg,
+	BorderSizePixel = 0,
+	Active = true,
+	ZIndex = 100,
+}, screenGui)
+round(main, 14)
+stroke(main, C.edge)
+
+local scale = make("UIScale", { Scale = 1 }, main)
+
+local header = make("Frame", {
+	Name = "Header",
+	Size = UDim2.new(1, 0, 0, 46),
+	BackgroundColor3 = C.card,
+	BorderSizePixel = 0,
+	Active = true,
+}, main)
+round(header, 12)
+
+local title = label(
+	header, "PRECISION / SETUP",
+	UDim2.new(1, -110, 1, 0), UDim2.fromOffset(18, 0), 14
+)
+title.Font = Enum.Font.GothamBold
+
+local minimizeButton = button(
+	header, "Minimize", "–",
+	UDim2.fromOffset(30, 28), UDim2.new(1, -76, 0, 9)
+)
+
+local closeButton = button(
+	header, "Close", "×",
+	UDim2.fromOffset(30, 28), UDim2.new(1, -40, 0, 9)
+)
+closeButton.BackgroundColor3 = C.red
+
+local body = make("Frame", {
+	Name = "Body",
+	Position = UDim2.fromOffset(0, 46),
+	Size = UDim2.new(1, 0, 1, -46),
+	BackgroundTransparency = 1,
+}, main)
+
+local chooser = make("Frame", {
+	Name = "DeviceChooser",
+	Size = UDim2.fromScale(1, 1),
+	BackgroundTransparency = 1,
+}, body)
+
+local chooseTitle = label(
+	chooser, "Choose your Device",
+	UDim2.new(1, -40, 0, 32), UDim2.fromOffset(20, 18), 24
+)
+chooseTitle.Font = Enum.Font.GothamBold
+chooseTitle.TextXAlignment = Enum.TextXAlignment.Center
+
+local chooseNote = label(
+	chooser, "Pick a layout to get started.",
+	UDim2.new(1, -40, 0, 24), UDim2.fromOffset(20, 53), 13, C.muted
+)
+chooseNote.TextXAlignment = Enum.TextXAlignment.Center
+
+local function deviceButton(name, x, mobile)
+	local result = make("ImageButton", {
+		Name = name,
+		Image = "",
+		Size = UDim2.fromOffset(238, 158),
+		Position = UDim2.fromOffset(x, 94),
+		BackgroundColor3 = C.card,
+		BorderSizePixel = 0,
+	}, chooser)
+	round(result, 12)
+	stroke(result)
+
+	local icon = make("Frame", {
+		Name = "DeviceIcon",
+		BackgroundTransparency = 1,
+		Size = UDim2.fromOffset(84, 76),
+		Position = UDim2.new(0.5, -42, 0, 18),
+	}, result)
+
+	local outline = make("Frame", {
+		Size = mobile and UDim2.fromOffset(34, 62) or UDim2.fromOffset(74, 45),
+		Position = mobile and UDim2.fromOffset(25, 0) or UDim2.fromOffset(5, 2),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+	}, icon)
+	round(outline, 5)
+	stroke(outline, C.blue, 3)
+
+	if mobile then
+		local home = make("Frame", {
+			Size = UDim2.fromOffset(12, 3),
+			Position = UDim2.fromOffset(36, 53),
+			BackgroundColor3 = C.blue,
+			BorderSizePixel = 0,
+		}, icon)
+		round(home, 2)
+	else
+		make("Frame", {
+			Size = UDim2.fromOffset(4, 12),
+			Position = UDim2.fromOffset(40, 49),
+			BackgroundColor3 = C.blue,
+			BorderSizePixel = 0,
+		}, icon)
+
+		local base = make("Frame", {
+			Size = UDim2.fromOffset(38, 4),
+			Position = UDim2.fromOffset(23, 61),
+			BackgroundColor3 = C.blue,
+			BorderSizePixel = 0,
+		}, icon)
+		round(base, 2)
+	end
+
+	local text = label(
+		result, name,
+		UDim2.new(1, 0, 0, 28), UDim2.fromOffset(0, 107), 17
+	)
+	text.TextXAlignment = Enum.TextXAlignment.Center
+	text.Font = Enum.Font.GothamBold
+	return result
+end
+
+local pcButton = deviceButton("PC", 32, false)
+local mobileButton = deviceButton("MOBILE", 290, true)
+
+UI.windowPosition = nil
+
+function UI.fit()
+	local camera = Workspace.CurrentCamera
+	if not camera then return end
+
+	local viewport = camera.ViewportSize
+	if viewport.X < 100 or viewport.Y < 100 then return end
+
+	local inset = select(1, GuiService:GetGuiInset())
+	local top = math.max(12, inset.Y + 8)
+	local fullWidth = state.device == nil and 560
+		or (state.device == "MOBILE" and 520 or 920)
+	local fullHeight = state.device == nil and 340
+		or (state.device == "MOBILE" and 760 or 620)
+
+	local availableX = math.max(1, viewport.X - 24)
+	local availableY = math.max(1, viewport.Y - top - 12)
+
+	if state.device == "MOBILE" then
+		fullWidth = math.min(fullWidth, availableX)
+		fullHeight = math.min(fullHeight, availableY)
+	end
+
+	scale.Scale = math.min(1, availableX / fullWidth, availableY / fullHeight)
+
+	local width = state.minimized and 340 or fullWidth
+	local height = state.minimized and 46 or fullHeight
+	main.Size = UDim2.fromOffset(width, height)
+
+	local physical = Vector2.new(width, height) * scale.Scale
+	local position = UI.windowPosition or Vector2.new(
+		(viewport.X - physical.X) / 2,
+		top + (availableY - physical.Y) / 2
+	)
+
+	position = Vector2.new(
+		math.clamp(position.X, 12, math.max(12, viewport.X - physical.X - 12)),
+		math.clamp(position.Y, top, math.max(top, viewport.Y - physical.Y - 12))
+	)
+
+	UI.windowPosition = position
+	main.Position = UDim2.fromOffset(position.X, position.Y)
+	body.Visible = not state.minimized
+	minimizeButton.Text = state.minimized and "+" or "–"
+end
+
+connect(minimizeButton.Activated, function()
+	state.minimized = not state.minimized
+	UI.fit()
+end)
+
 do
-    local dragging, dragInput, dragStart, startPos
-    local function update(input)
-        local delta = input.Position - dragStart
-        mainFrame.Position = UDim2.new(
-            startPos.X.Scale, startPos.X.Offset + delta.X,
-            startPos.Y.Scale, startPos.Y.Offset + delta.Y
-        )
-    end
-    titleBar.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 then
-            dragging = true
-            dragStart = input.Position
-            startPos = mainFrame.Position
-            input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then
-                    dragging = false
-                end
-            end)
-        end
-    end)
-    titleBar.InputChanged:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseMovement then
-            dragInput = input
-        end
-    end)
-    UserInput.InputChanged:Connect(function(input)
-        if input == dragInput and dragging then
-            update(input)
-        end
-    end)
+	local pointer, start, initial
+
+	connect(header.InputBegan, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			pointer = input
+			start = input.Position
+			initial = UI.windowPosition or Vector2.zero
+		end
+	end)
+
+	connect(UserInputService.InputChanged, function(input)
+		if pointer and (
+			input == pointer
+				or (
+					pointer.UserInputType == Enum.UserInputType.MouseButton1
+					and input.UserInputType == Enum.UserInputType.MouseMovement
+				)
+			) then
+			local delta = input.Position - start
+			UI.windowPosition = initial + Vector2.new(delta.X, delta.Y)
+			UI.fit()
+		end
+	end)
+
+	connect(UserInputService.InputEnded, function(input)
+		if input == pointer then pointer = nil end
+	end)
+
+	connect(UserInputService.WindowFocusReleased, function()
+		pointer = nil
+	end)
 end
 
--- Minimize Button
-local btnMinimize = Instance.new("TextButton")
-btnMinimize.Name = "BtnMinimize"
-btnMinimize.Text = "-"
-btnMinimize.Font = Enum.Font.SourceSansBold
-btnMinimize.TextSize = 20
-btnMinimize.Size = UDim2.new(0, 24, 0, 24)
-btnMinimize.Position = UDim2.new(1, -48, 0, 0)
-btnMinimize.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
-btnMinimize.Parent = titleBar
+-- Dialogs keep the tab bar accessible.
 
-local minimized = false
-btnMinimize.MouseButton1Click:Connect(function()
-    minimized = not minimized
-    mainFrame.Size = minimized and UDim2.new(0, 300, 0, 24) or UDim2.new(0, 300, 0, 100)
+local dialog = make("Frame", {
+	Name = "Dialog",
+	Position = UDim2.fromOffset(12, 94),
+	Size = UDim2.new(1, -24, 1, -106),
+	BackgroundColor3 = C.bg,
+	BorderSizePixel = 0,
+	Visible = false,
+	ZIndex = 200,
+	Active = true,
+}, main)
+round(dialog, 10)
+stroke(dialog, C.blue)
+
+local dialogTitle = label(
+	dialog, "Help",
+	UDim2.new(1, -65, 0, 38), UDim2.fromOffset(16, 4), 16
+)
+dialogTitle.Font = Enum.Font.GothamBold
+
+local dialogClose = button(
+	dialog, "Dismiss", "×",
+	UDim2.fromOffset(28, 28), UDim2.new(1, -38, 0, 8)
+)
+
+local dialogContent = make("ScrollingFrame", {
+	Name = "Contents",
+	Position = UDim2.fromOffset(16, 48),
+	Size = UDim2.new(1, -32, 1, -64),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ScrollBarThickness = 4,
+}, dialog)
+
+make("UIListLayout", {
+	Padding = UDim.new(0, 8),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, dialogContent)
+
+connect(dialogClose.Activated, function()
+	dialog.Visible = false
+	state.capture = nil
 end)
 
--- Close Button
-local btnClose = Instance.new("TextButton")
-btnClose.Name = "BtnClose"
-btnClose.Text = "X"
-btnClose.Font = Enum.Font.SourceSansBold
-btnClose.TextSize = 20
-btnClose.Size = UDim2.new(0, 24, 0, 24)
-btnClose.Position = UDim2.new(1, -24, 0, 0)
-btnClose.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
-btnClose.Parent = titleBar
+function UI.openDialog(name)
+	for _, connection in ipairs(dialogConnections) do
+		connection:Disconnect()
+	end
+	table.clear(dialogConnections)
 
-btnClose.MouseButton1Click:Connect(function()
-    if aimConnection then aimConnection:Disconnect() end
-    screenGui:Destroy()
-end)
+	for _, child in ipairs(dialogContent:GetChildren()) do
+		if child:IsA("GuiObject") then child:Destroy() end
+	end
 
--- Username TextBox
-local txtUser = Instance.new("TextBox")
-txtUser.Name = "TxtUser"
-txtUser.PlaceholderText = "Type usernames (comma separated)..."
-txtUser.Font = Enum.Font.SourceSans
-txtUser.TextSize = 16
-txtUser.ClearTextOnFocus = false
-txtUser.Size = UDim2.new(1, -10, 0, 30)
-txtUser.Position = UDim2.new(0, 5, 0, 34)
-txtUser.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
-txtUser.TextColor3 = Color3.fromRGB(255, 255, 255)
-txtUser.Parent = mainFrame
-
--- Aimbot Toggle Button
-local btnToggle = Instance.new("TextButton")
-btnToggle.Name = "BtnToggle"
-btnToggle.Text = "Aimbot: OFF"
-btnToggle.Font = Enum.Font.SourceSansBold
-btnToggle.TextSize = 16
-btnToggle.Size = UDim2.new(0, 100, 0, 30)
-btnToggle.Position = UDim2.new(1, -105, 0, 34)
-btnToggle.BackgroundColor3 = Color3.fromRGB(70, 0, 0)
-btnToggle.TextColor3 = Color3.fromRGB(255, 255, 255)
-btnToggle.Parent = mainFrame
-
---------------------------------------------------------------------
--- MULTI‑PLAYER TARGETING SYSTEM
---------------------------------------------------------------------
-
--- Returns all players matching comma‑separated partial names
-local function getTargetPlayers(text)
-    local results = {}
-    local parts = string.split(text, ",")
-
-    for _, raw in ipairs(parts) do
-        local partial = raw:lower():gsub("%s+", "")
-        if partial ~= "" then
-            for _, plr in ipairs(Players:GetPlayers()) do
-                if plr ~= localPlayer and plr.Name:lower():find(partial, 1, true) then
-                    table.insert(results, plr)
-                end
-            end
-        end
-    end
-
-    return results
+	dialogTitle.Text = name
+	dialogContent.CanvasPosition = Vector2.zero
+	dialog.Visible = true
+	dialog.Size = UDim2.new(1, -24, 1, -106)
 end
 
--- Update textbox color based on matches
-txtUser.FocusLost:Connect(function()
-    local list = getTargetPlayers(txtUser.Text)
-    if #list > 0 then
-        txtUser.BackgroundColor3 = Color3.fromRGB(25, 50, 25)
+function UI.help(name, text)
+	UI.openDialog(name)
+	dialog.Size = UDim2.new(1, -24, 0, math.min(200, main.Size.Y.Offset - 106))
+
+	local result = label(
+		dialogContent, text,
+		UDim2.new(1, -12, 0, 0), nil, 16
+	)
+	result.TextWrapped = true
+	result.AutomaticSize = Enum.AutomaticSize.Y
+end
+
+local function helpButton(parent, name, text, position)
+	local result = button(
+		parent, "Help_" .. name:gsub("%W", ""), "?",
+		UDim2.fromOffset(25, 28),
+		position or UDim2.new(1, -25, 0, 3)
+	)
+	result.TextColor3 = C.blue
+	connect(result.Activated, function() UI.help(name, text) end)
+	return result
+end
+
+local function row(parent, name, height)
+	return make("Frame", {
+		Name = name,
+		Size = UDim2.new(1, 0, 0, height or 34),
+		BackgroundTransparency = 1,
+		LayoutOrder = #parent:GetChildren(),
+	}, parent)
+end
+
+local function toggleRow(parent, name, getter, setter, help)
+	local container = row(parent, name:gsub("%W", "") .. "Row")
+	local control = button(
+		container, name:gsub("%W", ""), "",
+		UDim2.new(1, -32, 0, 32)
+	)
+
+	local function paint()
+		if not control.Parent then return false end
+		local enabled = getter()
+		assign(control, "Text", name .. "   " .. (enabled and "ON" or "OFF"))
+		assign(control, "BackgroundColor3", enabled and C.on or C.button)
+		assign(control, "TextColor3", enabled and C.green or C.text)
+	end
+
+	connect(control.Activated, function()
+		setter(not getter())
+		paint()
+	end)
+
+	table.insert(painters, paint)
+	paint()
+	helpButton(container, name, help)
+	return control, container
+end
+
+local function pairToggle(
+	parent,
+	leftName, leftGet, leftSet, leftHelp,
+	rightName, rightGet, rightSet, rightHelp
+)
+	local container = row(parent, leftName:gsub("%W", "") .. "Row", 34)
+
+	for index, spec in ipairs({
+		{leftName, leftGet, leftSet, leftHelp},
+		{rightName, rightGet, rightSet, rightHelp},
+		}) do
+		local half = make("Frame", {
+			Size = UDim2.new(0.5, -4, 1, 0),
+			Position = UDim2.new((index - 1) * 0.5, (index - 1) * 4, 0, 0),
+			BackgroundTransparency = 1,
+		}, container)
+
+		local control = button(
+			half, spec[1]:gsub("%W", ""), "",
+			UDim2.new(1, -29, 0, 32)
+		)
+		control.TextSize = 11
+
+		local function paint()
+			if not control.Parent then return false end
+			assign(control, "Text", (spec[2]() and "[x] " or "[ ] ") .. spec[1])
+			assign(control, "BackgroundColor3", spec[2]() and C.on or C.button)
+		end
+
+		connect(control.Activated, function()
+			spec[3](not spec[2]())
+			paint()
+		end)
+
+		table.insert(painters, paint)
+		paint()
+		helpButton(half, spec[1], spec[4])
+	end
+
+	return container
+end
+
+local function textBox(parent, name, placeholder)
+	local container = row(parent, name .. "Row", 34)
+	local control = make("TextBox", {
+		Name = name,
+		Size = UDim2.new(1, 0, 0, 32),
+		BackgroundColor3 = C.bg,
+		BorderSizePixel = 0,
+		Text = "",
+		PlaceholderText = placeholder,
+		ClearTextOnFocus = false,
+		TextColor3 = C.text,
+		PlaceholderColor3 = C.muted,
+		Font = Enum.Font.Gotham,
+		TextSize = 12,
+	}, container)
+	round(control, 6)
+	return control
+end
+
+local function slider(parent, name, minimum, maximum, default, help, options)
+	options = options or {}
+
+	local bind = (
+		parent == dialogContent or parent:IsDescendantOf(dialogContent)
+	) and dialogConnect or connect
+
+	local container = row(
+		parent, name:gsub("%W", "") .. "Row",
+		options.marks and 74 or 62
+	)
+
+	label(container, name, UDim2.new(1, -100, 0, 22), nil, 12)
+
+	local valueLabel = label(
+		container, "", UDim2.fromOffset(62, 22),
+		UDim2.new(1, -94, 0, 0), 12, C.blue
+	)
+	valueLabel.TextXAlignment = Enum.TextXAlignment.Right
+
+	helpButton(container, name, help, UDim2.new(1, -25, 0, 0))
+
+	local track = make("Frame", {
+		Name = "Track",
+		Size = UDim2.new(1, -18, 0, 22),
+		Position = UDim2.fromOffset(9, 27),
+		BackgroundTransparency = 1,
+		Active = true,
+	}, container)
+
+	local bar = make("Frame", {
+		Size = UDim2.new(1, 0, 0, 5),
+		Position = UDim2.new(0, 0, 0.5, -2),
+		BackgroundColor3 = C.edge,
+		BorderSizePixel = 0,
+	}, track)
+	round(bar, 3)
+
+	local fill = make("Frame", {
+		Size = UDim2.fromScale(0, 1),
+		BackgroundColor3 = C.blue,
+		BorderSizePixel = 0,
+	}, bar)
+	round(fill, 3)
+
+	local knob = make("Frame", {
+		Name = "Knob",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Size = UDim2.fromOffset(12, 18),
+		BackgroundColor3 = C.text,
+		BorderSizePixel = 0,
+		Active = true,
+		ZIndex = 3,
+	}, track)
+	round(knob, 4)
+
+	local value, pointer, initialized = default, nil, false
+	local control = {}
+
+	function control.SetValue(newValue, silent)
+		newValue = math.clamp(newValue, minimum, maximum)
+		if initialized and value == newValue then return end
+
+		value, initialized = newValue, true
+
+		local alpha = (value - minimum) / (maximum - minimum)
+		knob.Position = UDim2.fromScale(alpha, 0.5)
+		fill.Size = UDim2.fromScale(alpha, 1)
+		valueLabel.Text = string.format(options.format or "%.1f", value)
+		container:SetAttribute("Value", value)
+
+		if options.changed and not silent then
+			options.changed(value)
+		end
+	end
+
+	function control.GetValue()
+		return value
+	end
+
+	local function setX(x)
+		if options.disabled and options.disabled() then return end
+
+		local width = track.AbsoluteSize.X
+		if width <= 0 then return end
+
+		local alpha = math.clamp(
+			(x - track.AbsolutePosition.X) / width, 0, 1
+		)
+		local newValue = minimum + alpha * (maximum - minimum)
+		local closest, best = nil, 9
+
+		for _, preset in ipairs(options.marks or {}) do
+			local distance = math.abs(
+				alpha - (preset - minimum) / (maximum - minimum)
+			) * width
+
+			if distance < best then
+				closest, best = preset, distance
+			end
+		end
+
+		if alpha == 0 then
+			newValue = minimum
+		elseif alpha == 1 then
+			newValue = maximum
+		else
+			newValue = closest
+				or math.round(newValue / (options.step or 0.1))
+				* (options.step or 0.1)
+		end
+
+		control.SetValue(newValue)
+	end
+
+	local function begin(input)
+		if options.disabled and options.disabled() then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			pointer = input
+			setX(input.Position.X)
+		end
+	end
+
+	bind(track.InputBegan, begin)
+	bind(bar.InputBegan, begin)
+	bind(knob.InputBegan, begin)
+
+	bind(UserInputService.InputChanged, function(input)
+		if pointer and (
+			input == pointer
+				or (
+					pointer.UserInputType == Enum.UserInputType.MouseButton1
+					and input.UserInputType == Enum.UserInputType.MouseMovement
+				)
+			) then
+			setX(input.Position.X)
+		end
+	end)
+
+	bind(UserInputService.InputEnded, function(input)
+		if input == pointer then pointer = nil end
+	end)
+
+	bind(UserInputService.WindowFocusReleased, function()
+		pointer = nil
+	end)
+
+	for _, preset in ipairs(options.marks or {}) do
+		local alpha = (preset - minimum) / (maximum - minimum)
+
+		make("Frame", {
+			Size = UDim2.fromOffset(2, 10),
+			Position = UDim2.new(alpha, -1, 0.5, -5),
+			BackgroundColor3 = YELLOW,
+			BorderSizePixel = 0,
+			ZIndex = 2,
+		}, track)
+
+		local mark = button(
+			track,
+			string.format("Preset%03d", math.round(preset * 1000)),
+			string.format(options.markFormat or "%.3f", preset),
+			UDim2.fromOffset(46, 20),
+			UDim2.new(alpha, -math.min(alpha * 46, 23), 1, 1)
+		)
+		mark.TextSize = 10
+		mark.TextColor3 = YELLOW
+
+		bind(mark.Activated, function()
+			if not options.disabled or not options.disabled() then
+				control.SetValue(preset)
+			end
+		end)
+	end
+
+	control.SetValue(default, true)
+	return control
+end
+
+local function card(parent, name)
+	local frame = make("Frame", {
+		Name = name:gsub("%W", ""),
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = C.card,
+		BorderSizePixel = 0,
+		LayoutOrder = #parent:GetChildren(),
+	}, parent)
+	round(frame, 10)
+
+	make("UIPadding", {
+		PaddingTop = UDim.new(0, 10),
+		PaddingBottom = UDim.new(0, 10),
+		PaddingLeft = UDim.new(0, 12),
+		PaddingRight = UDim.new(0, 12),
+	}, frame)
+
+	make("UIListLayout", {
+		Padding = UDim.new(0, 5),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, frame)
+
+	local heading = label(
+		frame, name:upper(),
+		UDim2.new(1, 0, 0, 20), nil, 11, C.blue
+	)
+	heading.Font = Enum.Font.GothamBold
+	heading.LayoutOrder = 0
+	return frame
+end
+
+local tabs = make("Frame", {
+	Name = "Tabs",
+	Position = UDim2.fromOffset(14, 6),
+	Size = UDim2.new(1, -28, 0, 34),
+	BackgroundTransparency = 1,
+	Visible = false,
+}, body)
+
+local aimTab = button(tabs, "Aim", "AIM", UDim2.fromOffset(100, 32))
+local espTab = button(
+	tabs, "ESP", "ESP",
+	UDim2.fromOffset(100, 32), UDim2.fromOffset(108, 0)
+)
+local advancedButton = button(
+	tabs, "CameraKeys", "Camera / Keys",
+	UDim2.fromOffset(128, 32), UDim2.new(1, -128, 0, 0)
+)
+
+local status = label(
+	body, "", UDim2.new(1, -28, 0, 34),
+	UDim2.new(0, 14, 1, -38), 12, C.green
+)
+status.TextWrapped = true
+status.Visible = false
+status.Name = "Status"
+
+local pages = {}
+
+local function page(name)
+	local frame = make("ScrollingFrame", {
+		Name = name .. "Page",
+		Position = UDim2.fromOffset(14, 48),
+		Size = UDim2.new(1, -28, 1, -92),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 4,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		Visible = false,
+	}, body)
+	pages[name] = frame
+	return frame
+end
+
+local aimPage, espPage = page("Aim"), page("ESP")
+local precisionRow = row(aimPage, "PrecisionRow", 38)
+
+local precisionButton = button(
+	precisionRow, "PrecisionLock", "PRECISION LOCK   OFF",
+	UDim2.new(1, -34, 1, 0)
+)
+precisionButton.TextSize = 16
+
+helpButton(
+	precisionRow, "Precision Lock",
+	"Turns predicted camera aiming on or off. It does not fire your tool. Choose Manual Select or Auto Select below."
+)
+
+connect(precisionButton.Activated, function()
+	Aim.setPrecision(not state.precision)
+end)
+
+table.insert(painters, function()
+	assign(precisionButton, "Text",
+		"PRECISION LOCK   " .. (state.precision and "ON" or "OFF"))
+	assign(precisionButton, "BackgroundColor3",
+		state.precision and C.on or C.button)
+end)
+
+local columnSets = {}
+
+local function columns(parent, y)
+	local container = make("Frame", {
+		Name = "Columns",
+		Position = UDim2.fromOffset(0, y),
+		Size = UDim2.new(1, -5, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+	}, parent)
+
+	local left = make("Frame", {
+		Name = "Left",
+		Size = UDim2.new(0.5, -6, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+	}, container)
+
+	local right = make("Frame", {
+		Name = "Right",
+		Position = UDim2.new(0.5, 6, 0, 0),
+		Size = UDim2.new(0.5, -6, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+	}, container)
+
+	for _, column in ipairs({left, right}) do
+		make("UIListLayout", {
+			Padding = UDim.new(0, 10),
+			SortOrder = Enum.SortOrder.LayoutOrder,
+		}, column)
+	end
+
+	table.insert(columnSets, {left, right})
+	return left, right
+end
+
+local left, right = columns(aimPage, 50)
+local predictionCard = card(left, "Prediction")
+
+pairToggle(
+    predictionCard,
+    "Auto Predict",function() return state.autoPredict end,
+    function(value)
+        state.autoPredict=value
+        if not value then state.lead=state.savedLead; UI.predictSlider.SetValue(state.lead,true) end
+    end,
+    "Adjusts prediction using target movement speed. Turn it off to choose your own lead.",
+    "FPS Aim Override",function() return state.fpsOverride end,
+    function(value) Aim.setFPSOverride(value) end,
+    "For camera/cursor-based FPS tools. Forces exposed-part selection: head first, then exposed torso or limbs. Uses your character's head for visibility and reapplies upright aim late in the frame. Custom weapon aim systems may need game-specific integration."
+)
+
+UI.predictSlider = slider(
+	predictionCard, "Predict Slider", 0, 0.5, 0.100,
+	"How far ahead of movement to aim, in seconds. Yellow marks snap to 0.001 and 0.100. Auto Predict controls this slider while enabled.",
+	{
+		format = "%.3f",
+		step = 0.001,
+		marks = {0.001, 0.100},
+		disabled = function() return state.autoPredict end,
+		changed = function(value)
+			state.lead = value
+			state.savedLead = value
+		end,
+	}
+)
+
+local targetingCard = card(left, "Targeting")
+targetingCard:FindFirstChildOfClass("UIListLayout").Padding=UDim.new(0,3)
+
+toggleRow(
+	targetingCard, "Manual Select",
+	function() return state.manual end,
+	function(value)
+		state.manual = value
+		state.auto = false
+		Aim.clear()
+		state.armed = false
+	end,
+	"Tap your Select/Arm key inside a circle to lock. Tap again to release. Hold the configured key or arm button for 0.4 seconds to latch a hard lock."
+)
+
+toggleRow(
+	targetingCard, "Allow Covered Targets",
+	function() return state.allowCovered end,
+	function(value)
+		state.allowCovered = value
+		Aim.clear()
+	end,
+	"Allows locks behind walls or terrain. When off, normal selection requires an exposed aim point. This changes camera targeting, not tool hit detection."
+)
+
+pairToggle(
+	targetingCard,
+	"Auto Select",
+	function() return state.auto end,
+	function(value)
+		state.auto = value
+		state.manual = false
+		state.armed = false
+		Aim.clear()
+	end,
+	"Tap your Select/Arm key to arm or disarm. Enter a circle to lock; leave to release. Hold the configured key or arm button for 0.4 seconds to hard lock. Tap once to release and disarm.",
+	"Distance Minimize",
+	function() return state.distanceMinimize end,
+	function(value) state.distanceMinimize = value end,
+	"Shrinks circles for distant targets. Radius stays between 24 pixels and your chosen radius, up to 600 pixels."
+)
+
+do
+    local container=row(targetingCard,"RadiusEscapeRow",74)
+    local radiusColumn=make("Frame",{Name="Radius",Size=UDim2.new(.5,-5,1,0),BackgroundTransparency=1},container)
+    local escapeColumn=make("Frame",{Name="Escape",Position=UDim2.new(.5,5,0,0),Size=UDim2.new(.5,-5,1,0),BackgroundTransparency=1},container)
+    UI.radiusSlider=slider(radiusColumn,"Circle radius",24,600,100,
+        "Acquisition circle radius in pixels. Distance Minimize can shrink distant circles.",
+        {format="%.0f",step=1,changed=function(value)state.radius=value end})
+    UI.escapeSlider=slider(escapeColumn,"Escape strength",1,4,1,
+        "1x is the original release boundary. Higher values retain the current target farther beyond its circle. In FPS Override this measures your mouse movement, so camera correction cannot trap the lock. Hard lock ignores this slider.",
+        {format="%.1fx",markFormat="%.1fx",step=.1,marks={1},changed=function(value)state.escapeStrength=value end})
+end
+
+UI.selectAction = button(
+	targetingCard, "SelectAction", "SELECT / ARM",
+	UDim2.new(1, 0, 0, 30)
+)
+UI.selectAction.LayoutOrder = 99
+
+connect(UI.selectAction.InputBegan, function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		Aim.beginSelect(true, input)
+	end
+end)
+
+local circlesCard = card(right, "Target Circles")
+
+local teamsButton, teamsRow = toggleRow(
+	circlesCard, "Target Teams",
+	function() return state.targetTeams end,
+	function(value)
+		state.targetTeams = value
+		if value then state.targetAll = false end
+		Aim.clear()
+	end,
+	"Targets checked enemy player teams. Your own team is excluded. Open the arrow to choose teams. NPC targeting uses its own switch."
+)
+teamsButton.Size = UDim2.new(1, -67, 0, 32)
+
+local teamsExpand = button(
+	teamsRow, "ChooseTeams", ">",
+	UDim2.fromOffset(28, 32), UDim2.new(1, -61, 0, 0)
+)
+connect(teamsExpand.Activated, function() UI.showTeams() end)
+
+toggleRow(
+	circlesCard, "Target All",
+	function() return state.targetAll end,
+	function(value)
+		state.targetAll = value
+		if value then state.targetTeams = false end
+		Aim.clear()
+	end,
+	"Allows other living players, including teammates. NPCs use Target NPCs. Whitelist and equipped-tool rules still apply."
+)
+
+toggleRow(
+	circlesCard, "Target NPCs",
+	function() return state.targetNPCs end,
+	function(value)
+		state.targetNPCs = value
+		Aim.clear()
+		if value and Aim.scanNPCs then Aim.scanNPCs() end
+	end,
+	"Adds NPC rigs and dummies. Starts off and works alongside either player filter. Enable this alone to target only NPCs."
+)
+
+toggleRow(
+	circlesCard, "Target When Equipped",
+	function() return state.equippedOnly end,
+	function(value)
+		state.equippedOnly = value
+		Aim.clear()
+	end,
+	"Only shows circles and allows aiming while a Tool is equipped. Unequipping pauses a hard lock and stops normal aiming."
+)
+
+toggleRow(
+	circlesCard, "Snap",
+	function() return state.snap end,
+	function(value) state.snap = value end,
+	"Moves the camera instantly. When off, the camera turns smoothly."
+)
+
+local partRow = row(circlesCard, "AimPartRow", 34)
+local partButton = button(
+	partRow, "AimPart", "Aim Part: Torso",
+	UDim2.new(0.5, -34, 0, 32)
+)
+
+helpButton(
+	partRow, "Aim Part",
+	"Chooses Head or Torso for normal aiming.",
+	UDim2.new(0.5, -29, 0, 2)
+)
+
+local autoPartButton = button(
+	partRow, "AutoAimPart", "[ ] Auto Aim Part",
+	UDim2.new(0.5, -34, 0, 32), UDim2.new(0.5, 4, 0, 0)
+)
+autoPartButton.TextSize = 11
+
+helpButton(
+	partRow, "Auto Aim Part",
+	"Prefers exposed torso, then exposed head or limbs. Visibility is checked from your character, not your zoomed-out camera."
+)
+
+connect(partButton.Activated, function()
+	state.aimPart = state.aimPart == "Torso" and "Head" or "Torso"
+	Aim.clear()
+end)
+
+connect(autoPartButton.Activated, function()
+	state.autoPart = not state.autoPart
+	Aim.clear()
+end)
+
+table.insert(painters, function()
+	assign(partButton, "Text", "Aim Part: " .. state.aimPart)
+	assign(autoPartButton, "Text",
+		(state.autoPart and "[x] " or "[ ] ") .. "Auto Aim Part")
+	assign(autoPartButton, "BackgroundColor3",
+		state.autoPart and C.on or C.button)
+end)
+
+toggleRow(
+	circlesCard, "Whitelist",
+	function() return state.whitelist end,
+	function(value)
+		state.whitelist = value
+		Aim.clear()
+	end,
+	"Protects exact usernames, display names, or NPC names in the box. Use commas; capitalization does not matter. ESP remains separate."
+)
+
+UI.whitelistBox = textBox(
+	circlesCard, "WhitelistNames", "Safe names: Player1, Player2"
+)
+
+connect(UI.whitelistBox:GetPropertyChangedSignal("Text"), function()
+	Aim.clear()
+end)
+
+local customizeRow = row(circlesCard, "CircleAppearanceRow", 34)
+local customizeButton = button(
+	customizeRow, "CircleAppearance", "Circle appearance",
+	UDim2.new(1, -32, 0, 32)
+)
+
+helpButton(
+	customizeRow, "Circle appearance",
+	"Choose normal/covered and exposed ring colors, brightness, thickness, and transparency. Exposed means sampled body points are clear from your character."
+)
+
+connect(customizeButton.Activated, function()
+	UI.showCircleCustomization()
+end)
+
+-- ESP controls.
+
+local espLeft, espRight = columns(espPage, 0)
+local modesCard = card(espLeft, "ESP Modes")
+
+toggleRow(
+	modesCard, "Team highlight",
+	function() return esp.team end,
+	function(value)
+		esp.team = value
+		if value then esp.all = false end
+	end,
+	"Colors players using their teams. Specific outlines still have priority."
+)
+
+toggleRow(
+	modesCard, "Hide own teammates",
+	function() return esp.hideTeam end,
+	function(value) esp.hideTeam = value end,
+	"Hides teammates in Team highlight mode. Specific targets still have priority."
+)
+
+toggleRow(
+	modesCard, "All highlight",
+	function() return esp.all end,
+	function(value)
+		esp.all = value
+		if value then esp.team = false end
+	end,
+	"Highlights other loaded players in green."
+)
+
+toggleRow(
+	modesCard, "Specific outline + waypoint",
+	function() return esp.specific end,
+	function(value) esp.specific = value end,
+	"Adds yellow outlines, yellow username strokes, and waypoints to matching usernames. Unloaded targets use labeled last-known positions."
+)
+
+UI.specificNamesBox = textBox(
+	modesCard, "SpecificNames", "Partial usernames, comma separated"
+)
+
+local statusRow = row(modesCard, "ESPStatus", 46)
+UI.targetStatus = label(
+	statusRow, "Specific outlines are off.",
+	UDim2.fromScale(1, 1), nil, 11, C.muted
+)
+UI.targetStatus.TextWrapped = true
+
+local appearanceCard = card(espRight, "ESP Appearance")
+
+UI.teamTransparency = slider(
+	appearanceCard, "Team transparency", 0, 1, 0.3,
+	"0 is solid. 1 is invisible."
+)
+UI.allTransparency = slider(
+	appearanceCard, "All transparency", 0, 1, 0.3,
+	"0 is solid. 1 is invisible."
+)
+UI.specificTransparency = slider(
+	appearanceCard, "Specific outline transparency", 0, 1, 0,
+	"Controls yellow body and username outlines. 0 is solid; 1 is invisible."
+)
+UI.nameSize = slider(
+	appearanceCard, "Name label size", 10, 30, 18,
+	"Changes the size of ESP usernames."
+)
+
+local exposureNote = row(appearanceCard, "ExposureNote", 38)
+local exposureText = label(
+	exposureNote,
+	"Bright = exposed from your character.\nDim = covered. Specific outlines stay yellow.",
+	UDim2.fromScale(1, 1), nil, 11, C.muted
+)
+exposureText.TextWrapped = true
+
+function UI.setTab(name)
+	state.tab = name
+	dialog.Visible = false
+	state.capture = nil
+
+	for key, frame in pairs(pages) do
+		frame.Visible = state.device ~= nil and key == name
+	end
+
+	aimTab.BackgroundColor3 = name == "Aim" and C.on or C.button
+	espTab.BackgroundColor3 = name == "ESP" and C.on or C.button
+end
+
+connect(aimTab.Activated, function() UI.setTab("Aim") end)
+connect(espTab.Activated, function() UI.setTab("ESP") end)
+
+function UI.choose(device)
+	state.device = device
+	chooser.Visible = false
+	tabs.Visible = true
+	status.Visible = true
+	title.Text = "PRECISION / " .. device
+
+	if device == "MOBILE" then
+		for _, pair in ipairs(columnSets) do
+			local leftColumn, rightColumn = pair[1], pair[2]
+			leftColumn.Size = UDim2.new(1, 0, 0, 0)
+			rightColumn.Size = UDim2.new(1, 0, 0, 0)
+
+			local function reposition()
+				rightColumn.Position = UDim2.fromOffset(
+					0, leftColumn.AbsoluteSize.Y / scale.Scale + 10
+				)
+			end
+
+			connect(
+				leftColumn:GetPropertyChangedSignal("AbsoluteSize"),
+				reposition
+			)
+			reposition()
+		end
+	end
+
+	UI.windowPosition = nil
+	UI.fit()
+	UI.setTab("Aim")
+	screenGui:SetAttribute("Device", device)
+end
+
+connect(pcButton.Activated, function() UI.choose("PC") end)
+connect(mobileButton.Activated, function() UI.choose("MOBILE") end)
+
+function UI.showTeams()
+	UI.openDialog("Choose target teams")
+
+	local note = label(
+		dialogContent,
+		"Checked enemy teams get circles. Your own team is excluded. NPCs use their separate switch.",
+		UDim2.new(1, -12, 0, 38), nil, 13, C.muted
+	)
+	note.TextWrapped = true
+
+	local function add(team, name)
+		local key = team or "Neutral"
+		if state.teamChoices[key] == nil then
+			state.teamChoices[key] = true
+		end
+
+		local control = button(
+			dialogContent, "Team_" .. name:gsub("%W", ""), "",
+			UDim2.new(1, -12, 0, 34)
+		)
+
+		local function paint()
+			if not control.Parent then return false end
+			local own = team
+				and not LocalPlayer.Neutral
+				and LocalPlayer.Team == team
+
+			control.Text = (
+				state.teamChoices[key] and "[x] " or "[ ] "
+			) .. name .. (own and " (your team - excluded)" or "")
+			control.TextColor3 = team and team.TeamColor.Color or C.text
+		end
+
+		dialogConnect(control.Activated, function()
+			state.teamChoices[key] = not state.teamChoices[key]
+			Aim.clear()
+			paint()
+		end)
+		paint()
+	end
+
+	for _, team in ipairs(Teams:GetTeams()) do
+		add(team, team.Name)
+	end
+	add(nil, "Neutral / no team")
+end
+
+connect(Teams.ChildAdded, function(child)
+	if child:IsA("Team")
+		and dialog.Visible
+		and dialogTitle.Text == "Choose target teams" then
+		UI.showTeams()
+	end
+end)
+
+connect(Teams.ChildRemoved, function(child)
+	state.teamChoices[child] = nil
+	if dialog.Visible and dialogTitle.Text == "Choose target teams" then
+		UI.showTeams()
+	end
+end)
+
+function UI.showAdvanced()
+	UI.openDialog("Camera / Keys")
+
+	toggleRow(
+		dialogContent, "Free Zoom",
+		function() return state.freeZoom end,
+		function(value)
+			state.freeZoom = value
+			Aim.resetZoom()
+		end,
+		"Allows zooming without a target. Hold the zoom key to zoom in. Release to keep that zoom; tap to reset."
+	)
+
+	slider(
+		dialogContent, "Zoom speed", 2, 60, state.zoomRate,
+		"How quickly holding the zoom key narrows your view.",
+		{
+			format = "%.0f",
+			step = 1,
+			changed = function(value) state.zoomRate = value end,
+		}
+	)
+
+	for _, spec in ipairs({
+		{"Select / Arm key", "selectKey"},
+		{"Zoom key", "zoomKey"},
+		}) do
+		local control = button(
+			dialogContent, spec[2],
+			spec[1] .. ": " .. state[spec[2]].Name,
+			UDim2.new(1, -12, 0, 34)
+		)
+
+		dialogConnect(control.Activated, function()
+			state.capture = spec[2]
+			UI.captureButton = control
+			control.Text = "Press a keyboard key (Esc cancels)"
+		end)
+	end
+
+	local note = label(
+		dialogContent,
+		"U = Precision Lock, P = Auto Predict, Z = Snap, H = Aim Part.\nSelect/Arm and Zoom keys must be different.",
+		UDim2.new(1, -12, 0, 52), nil, 12, C.muted
+	)
+	note.TextWrapped = true
+end
+
+connect(advancedButton.Activated, UI.showAdvanced)
+
+function UI.showCircleCustomization()
+	UI.openDialog("Circle appearance")
+
+	local editingExposed = false
+	local modeRow = row(dialogContent, "ColorModeRow", 34)
+	local modeButton = button(
+		modeRow, "ColorMode", "Editing: normal / covered",
+		UDim2.new(1, -32, 0, 32)
+	)
+
+	helpButton(
+		modeRow, "Ring color mode",
+		"Click the mode button to switch between normal/covered and exposed ring colors. Settings last for this run."
+	)
+
+	local brightnessControl
+	local wheelRow = row(dialogContent, "ColorWheelRow", 224)
+
+	local wheel = make("Frame", {
+		Name = "ColorWheel",
+		Size = UDim2.fromOffset(208, 208),
+		Position = UDim2.fromOffset(4, 8),
+		BackgroundTransparency = 1,
+	}, wheelRow)
+
+	-- Native UI color wheel; no image downloads.
+	for index = 0, 71 do
+		local spoke = make("Frame", {
+			Size = UDim2.fromScale(1, 1),
+			BackgroundTransparency = 1,
+			Rotation = index * 5,
+			ZIndex = 1,
+		}, wheel)
+
+		make("Frame", {
+			AnchorPoint = Vector2.new(0.5, 1),
+			Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.new(0, 10, 0.5, 0),
+			BorderSizePixel = 0,
+			BackgroundColor3 = Color3.fromHSV(
+				(0.25 - index / 72) % 1, 1, 1
+			),
+			ZIndex = 1,
+		}, spoke)
+	end
+
+	for index = 23, 1, -1 do
+		local disk = make("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromScale(index / 24, index / 24),
+			BackgroundColor3 = WHITE,
+			BackgroundTransparency = index / (index + 1),
+			BorderSizePixel = 0,
+			ZIndex = 2,
+		}, wheel)
+		round(disk, 999)
+	end
+
+	local center = make("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(4, 4),
+		BackgroundColor3 = WHITE,
+		BorderSizePixel = 0,
+		ZIndex = 2,
+	}, wheel)
+	round(center, 999)
+
+	local shade = make("Frame", {
+		Name = "BrightnessShade",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = BLACK,
+		BorderSizePixel = 0,
+		ZIndex = 3,
+	}, wheel)
+	round(shade, 999)
+
+	local surface = make("ImageButton", {
+		Name = "InputSurface",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Image = "",
+		AutoButtonColor = false,
+		ZIndex = 5,
+	}, wheel)
+
+	local selector = make("Frame", {
+		Name = "Selection",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Size = UDim2.fromOffset(12, 12),
+		BackgroundColor3 = C.bg,
+		BackgroundTransparency = 0.3,
+		BorderSizePixel = 0,
+		ZIndex = 6,
+	}, wheel)
+	round(selector, 999)
+	stroke(selector, WHITE, 2)
+
+	label(
+		wheelRow, "Preview",
+		UDim2.new(1, -230, 0, 24),
+		UDim2.fromOffset(230, 12), 12, C.muted
+	)
+
+	local preview = make("Frame", {
+		Name = "RingPreview",
+		Size = UDim2.fromOffset(58, 58),
+		Position = UDim2.fromOffset(233, 48),
+		BackgroundTransparency = 1,
+	}, wheelRow)
+	round(preview, 999)
+
+	local previewStroke = stroke(
+		preview, state.circleColor, state.circleThickness
+	)
+
+	local rgb = label(
+		wheelRow, "", UDim2.new(1, -230, 0, 78),
+		UDim2.fromOffset(230, 122), 11, C.muted
+	)
+	rgb.TextWrapped = true
+	rgb.TextYAlignment = Enum.TextYAlignment.Top
+
+	local hue, saturation, value = state.circleColor:ToHSV()
+
+	local function refresh()
+		local color = Color3.fromHSV(hue, saturation, value)
+		state[
+		editingExposed and "circleExposedColor" or "circleColor"
+		] = color
+
+		shade.BackgroundTransparency = value
+		selector.Position = UDim2.fromScale(
+			0.5 + math.cos(hue * 2 * math.pi) * saturation * 0.5,
+			0.5 - math.sin(hue * 2 * math.pi) * saturation * 0.5
+		)
+
+		previewStroke.Color = color
+		previewStroke.Thickness = state.circleThickness
+		previewStroke.Transparency = state.circleTransparency
+
+		rgb.Text = string.format(
+			"R: %d\nG: %d\nB: %d",
+			math.round(color.R * 255),
+			math.round(color.G * 255),
+			math.round(color.B * 255)
+		)
+
+		surface:SetAttribute("Hue", hue)
+		surface:SetAttribute("Saturation", saturation)
+		surface:SetAttribute("Brightness", value)
+	end
+
+	local pointer
+
+	local function setPoint(point, starting)
+		if not wheel.Parent or not dialog.Visible then return end
+
+		-- InputObject.Position shares coordinates with AbsolutePosition.
+		local radius = wheel.AbsoluteSize.X * 0.5
+		if radius <= 0 then return end
+
+		local delta = Vector2.new(point.X, point.Y)
+		- wheel.AbsolutePosition
+		- wheel.AbsoluteSize * 0.5
+
+		if starting and delta.Magnitude > radius then return false end
+
+		saturation = math.clamp(delta.Magnitude / radius, 0, 1)
+		if delta.Magnitude > 0.001 then
+			hue = (math.atan2(-delta.Y, delta.X) / (2 * math.pi)) % 1
+		end
+
+		refresh()
+		return true
+	end
+
+	dialogConnect(surface.InputBegan, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			if setPoint(input.Position, true) then pointer = input end
+		end
+	end)
+
+	dialogConnect(UserInputService.InputChanged, function(input)
+		if pointer and (
+			input == pointer
+				or (
+					pointer.UserInputType == Enum.UserInputType.MouseButton1
+					and input.UserInputType == Enum.UserInputType.MouseMovement
+				)
+			) then
+			setPoint(input.Position, false)
+		end
+	end)
+
+	dialogConnect(UserInputService.InputEnded, function(input)
+		if input == pointer then pointer = nil end
+	end)
+
+	dialogConnect(UserInputService.WindowFocusReleased, function()
+		pointer = nil
+	end)
+
+	dialogConnect(wheel.Destroying, function()
+		pointer = nil
+	end)
+
+	brightnessControl = slider(
+		dialogContent, "Color brightness", 0, 1, value,
+		"Makes the selected ring color lighter or darker.",
+		{
+			format = "%.2f",
+			step = 0.01,
+			changed = function(newValue)
+				value = newValue
+				refresh()
+			end,
+		}
+	)
+
+	slider(
+		dialogContent, "Ring thickness", 0.5, 6, state.circleThickness,
+		"The ring width in screen pixels.",
+		{
+			format = "%.1f",
+			step = 0.1,
+			changed = function(newValue)
+				state.circleThickness = newValue
+				refresh()
+			end,
+		}
+	)
+
+	slider(
+		dialogContent, "Ring transparency", 0, 1, state.circleTransparency,
+		"0 is solid. 1 is invisible. This changes appearance, not the targeting area.",
+		{
+			format = "%.2f",
+			step = 0.01,
+			changed = function(newValue)
+				state.circleTransparency = newValue
+				refresh()
+			end,
+		}
+	)
+
+	dialogConnect(modeButton.Activated, function()
+		editingExposed = not editingExposed
+		hue, saturation, value = state[
+		editingExposed and "circleExposedColor" or "circleColor"
+		]:ToHSV()
+
+		modeButton.Text = editingExposed
+			and "Editing: exposed"
+			or "Editing: normal / covered"
+
+		brightnessControl.SetValue(value, true)
+		refresh()
+	end)
+
+	refresh()
+end
+
+UI.fit()
+
+-- Target registry and selection.
+
+local aimRecords = {}
+local dummySerial = 0
+local zoom = {
+	pressedAt = nil,
+	camera = nil,
+	original = nil,
+	value = nil,
+}
+local bindName = "PrecisionSuiteAim_" .. tostring(LocalPlayer.UserId)
+local lateBindName=bindName.."_FPSFinal"
+
+function Aim.resetZoom()
+	if zoom.camera and zoom.original then
+		pcall(function() zoom.camera.FieldOfView = zoom.original end)
+	end
+	zoom.pressedAt, zoom.camera, zoom.original, zoom.value = nil, nil, nil, nil
+end
+
+function Aim.clear()
+	state.target, state.hovered, state.anchor = nil, nil, nil
+	state.hardLocked = false
+    state.escapeMotion=Vector2.zero;state.escapePointer=nil;state.escapedTarget=nil
+	setAttribute(screenGui, "AimTarget", "")
+	setAttribute(screenGui, "AimPart", "")
+	Aim.resetZoom()
+end
+
+function Aim.setFPSOverride(value)
+    state.fpsOverride=value
+    state.selectPress=nil
+    Aim.clear()
+    Exposure.invalidateAll()
+end
+
+function Aim.setPrecision(value)
+	state.precision = value
+	if not value then
+		state.armed = false
+		state.selectPress = nil
+		Aim.clear()
+	end
+end
+
+function Aim.equipped()
+	local character = LocalPlayer.Character
+	return character and character:FindFirstChildOfClass("Tool") ~= nil
+end
+
+function Aim.gate()
+	return state.device ~= nil
+		and state.focused
+		and Exposure.origin() ~= nil
+		and (not state.equippedOnly or Aim.equipped())
+end
+
+local whitelistText, whitelistNames = nil, {}
+
+function Aim.isPlayer(target)
+	return target:IsA("Player")
+end
+
+function Aim.targetCharacter(target)
+	return Aim.isPlayer(target) and target.Character or target
+end
+
+function Aim.allowed(target)
+	local isPlayer = Aim.isPlayer(target)
+
+	if isPlayer then
+		if target == LocalPlayer or target.Parent ~= Players then return false end
+	else
+		if not target:IsA("Model")
+			or not target:IsDescendantOf(Workspace)
+			or target == LocalPlayer.Character
+			or Players:GetPlayerFromCharacter(target)
+			or (
+				LocalPlayer.Character
+					and target:IsDescendantOf(LocalPlayer.Character)
+			) then
+			return false
+		end
+	end
+
+	if UI.whitelistBox.Text ~= whitelistText then
+		whitelistText = UI.whitelistBox.Text
+		whitelistNames = parseNames(whitelistText)
+	end
+
+	if state.whitelist then
+		local humanoid = not isPlayer and target:FindFirstChildOfClass("Humanoid")
+		local display = isPlayer and target.DisplayName
+			or (humanoid and humanoid.DisplayName or target.Name)
+		local username = target.Name:lower()
+		display = display:lower()
+
+		for _, name in ipairs(whitelistNames) do
+			if username == name or display == name then return false end
+		end
+	end
+
+	if not isPlayer then return state.targetNPCs end
+	if state.targetAll then return true end
+	if not state.targetTeams then return false end
+
+	if not LocalPlayer.Neutral
+		and not target.Neutral
+		and LocalPlayer.Team
+		and target.Team == LocalPlayer.Team then
+		return false
+	end
+
+	local key = (not target.Neutral and target.Team) or "Neutral"
+	return state.teamChoices[key] ~= false
+end
+
+function Aim.character(target)
+	if not Aim.allowed(target) then return nil end
+
+	local character = Aim.targetCharacter(target)
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+	if not character
+		or not character:IsDescendantOf(Workspace)
+		or not humanoid
+		or humanoid.Health <= 0 then
+		return nil
+	end
+
+	return character
+end
+
+function Aim.cursor(camera)
+	if state.device == "MOBILE" then
+		return camera.ViewportSize * 0.5
+	end
+	return UserInputService:GetMouseLocation()
+end
+
+function Aim.overUI(point)
+	local position = main.AbsolutePosition - screenGui.AbsolutePosition
+	local size = main.AbsoluteSize
+
+	return point.X >= position.X
+		and point.X <= position.X + size.X
+		and point.Y >= position.Y
+		and point.Y <= position.Y + size.Y
+end
+
+function Aim.circleInfo(target, camera)
+	local character = Aim.character(target)
+	local root = positionPart(character)
+	if not root then return nil end
+
+	local projected, visible = camera:WorldToViewportPoint(root.Position)
+	if not visible or projected.Z <= 0 then return nil end
+
+	local radius = state.radius
+
+	if state.distanceMinimize then
+		local origin = Exposure.origin()
+		if not origin then return nil end
+
+		local distance = (root.Position - origin).Magnitude
+		radius = math.clamp(
+			state.radius * 60 / math.max(60, distance),
+			24,
+			math.min(600, state.radius)
+		)
+	end
+
+	return Vector2.new(projected.X, projected.Y), radius, character
+end
+
+function Aim.solution(target, force, limited)
+	local data = aimRecords[target]
+	local character = Aim.character(target)
+	if not data or not character then return nil end
+
+	local now = os.clock()
+	local allowCovered = state.allowCovered or state.hardLocked
+	local automatic=state.autoPart or state.fpsOverride
+    local mode = (state.fpsOverride and "FPSAuto" or (automatic and "Auto" or state.aimPart))
+		.. (allowCovered and ":covered" or ":visible")
+
+	local alivePart = not data.part or data.part:IsDescendantOf(character)
+	local lifetime = data.part and 0.10 or 0.20
+
+	if not force
+		and alivePart
+		and data.solutionMode == mode
+		and data.solutionAt
+		and now - data.solutionAt < lifetime
+		and data.solutionCharacter == character then
+		return data.part, data.point, data.offset
+	end
+
+	if limited then
+		if (Aim.remainingScans or 0) <= 0 then return nil end
+		Aim.remainingScans -= 1
+	end
+
+	data.solutionMode = mode
+	data.solutionCharacter = character
+	data.solutionAt = now
+	data.part, data.point, data.offset = nil, nil, nil
+
+	if not allowCovered or automatic then
+		data.part, data.point, data.offset = Exposure.choose(
+			character, automatic
+		)
+	end
+
+	if not data.part and allowCovered then
+		local part = state.aimPart == "Head" and partNamed(character, "Head")
+			or partNamed(character, "UpperTorso")
+			or partNamed(character, "Torso")
+			or partNamed(character, "Head")
+			or positionPart(character)
+
+		if part then
+			data.part = part
+			data.point = part.Position
+			data.offset = Vector3.zero
+		end
+	end
+
+	return data.part, data.point, data.offset
+end
+
+function Aim.pick(camera, cursor)
+	local candidates = {}
+
+	for target in pairs(aimRecords) do
+		local center, radius = Aim.circleInfo(target, camera)
+        if state.escapedTarget==target then
+            if not center or (cursor-center).Magnitude>radius then state.escapedTarget=nil
+            else continue end
+        end
+		if center then
+			local distance = (cursor - center).Magnitude
+
+			if distance <= radius then
+				local score = distance / radius
+				- (target == state.target and 0.05 or 0)
+				table.insert(candidates, {
+					target = target,
+					distance = score,
+				})
+			end
+		end
+	end
+
+	table.sort(candidates, function(a, b)
+		return a.distance < b.distance
+	end)
+
+	for _, entry in ipairs(candidates) do
+		if Aim.solution(entry.target, false, true) then
+			return entry.target
+		end
+	end
+
+	return nil
+end
+
+function Aim.acquire(target, cursor, camera)
+	state.target = target
+    state.escapePointer=cursor;state.escapeMotion=Vector2.zero
+	state.anchor = cursor / camera.ViewportSize
+	setAttribute(screenGui, "AimTarget", target.Name)
+end
+
+function Aim.selectAction(fromButton)
+	if not state.device or not state.precision then
+		UI.notice = "Turn Precision Lock on first."
+		UI.noticeUntil = os.clock() + 2
+		return
+	end
+
+	if state.hardLocked then
+		Aim.clear()
+		state.armed = false
+		return
+	end
+
+	if state.auto then
+		state.armed = not state.armed
+		Aim.clear()
+	elseif state.manual then
+		if state.target then
+			Aim.clear()
+			return
+		end
+
+		local camera = Workspace.CurrentCamera
+		if not camera or not Aim.gate() then return end
+
+		local cursor = (
+			fromButton or state.device == "MOBILE"
+		) and camera.ViewportSize * 0.5 or Aim.cursor(camera)
+
+		if not fromButton and Aim.overUI(cursor) then return end
+
+		Aim.remainingScans = 4
+		local target = Aim.pick(camera, cursor)
+
+		if target then
+			Aim.acquire(target, cursor, camera)
+		else
+			UI.notice = "No eligible target inside that circle."
+			UI.noticeUntil = os.clock() + 2
+		end
+	else
+		UI.notice = "Choose Manual Select or Auto Select first."
+		UI.noticeUntil = os.clock() + 2
+	end
+end
+
+-- Configurable keybind and on-screen button share the same tap/hold behavior.
+
+function Aim.beginSelect(fromButton, pointer)
+	if not state.device
+		or not state.precision
+		or (not state.auto and not state.manual) then
+		Aim.selectAction(fromButton)
+		return
+	end
+
+	if state.selectPress then return end
+
+	state.selectPress = {
+		at = os.clock(),
+		fromButton = fromButton,
+		pointer = pointer,
+		target = state.target,
+		mode = state.auto and "Auto" or "Manual",
+		held = false,
+		nextPick = 0,
+	}
+end
+
+function Aim.updateHold(now, camera)
+	local press = state.selectPress
+	if not press then return end
+
+	if not state.precision
+		or not state.focused
+		or press.mode ~= (state.auto and "Auto" or "Manual") then
+		state.selectPress = nil
+		return
+	end
+
+	if now - press.at < 0.4 then return end
+	press.held = true
+
+	if state.hardLocked
+		or now < press.nextPick
+		or not camera
+		or not Aim.gate() then
+		return
+	end
+
+	press.nextPick = now + 0.08
+
+	local cursor = press.fromButton
+		and camera.ViewportSize * 0.5
+		or Aim.cursor(camera)
+
+	state.hardLocked = true
+
+	local candidate = press.target
+		and Aim.character(press.target)
+		and press.target
+
+	if not candidate then
+		Aim.remainingScans = 4
+		candidate = Aim.pick(camera, cursor)
+	end
+
+	if candidate then
+		state.armed = true
+		Aim.acquire(candidate, cursor, camera)
+		state.anchor = Vector2.new(0.5, 0.5)
+	else
+		state.hardLocked = false
+		UI.notice = "Hold your Select/Arm input inside a target circle to hard lock."
+		UI.noticeUntil = now + 1
+	end
+end
+
+function Aim.endSelect()
+	local press = state.selectPress
+	if not press then return end
+
+	Aim.updateHold(os.clock(), Workspace.CurrentCamera)
+	state.selectPress = nil
+
+	if not press.held then
+		Aim.selectAction(press.fromButton)
+	end
+end
+
+local removeAim
+
+local function watchAim(target)
+	if target == LocalPlayer or aimRecords[target] then return end
+
+	local isPlayer = Aim.isPlayer(target)
+
+	if not isPlayer and (
+		not target:IsA("Model")
+			or not target:FindFirstChildOfClass("Humanoid")
+			or Players:GetPlayerFromCharacter(target)
+			or target == LocalPlayer.Character
+		) then
+		return
+	end
+
+	dummySerial += 1
+
+	local data = {
+		connections = {},
+		id = isPlayer and tostring(target.UserId) or ("Dummy" .. dummySerial),
+	}
+	aimRecords[target] = data
+
+	local function reset(character)
+		Exposure.forget(data.solutionCharacter)
+		if typeof(character) == "Instance" and character:IsA("Model") then
+			Exposure.forget(character)
+		end
+
+		data.solutionCharacter = nil
+		data.solutionAt, data.part, data.point, data.offset = nil, nil, nil, nil
+		data.exposed = false
+
+		if state.target == target then
+			if state.hardLocked then
+				Aim.resetZoom()
+			else
+				Aim.clear()
+			end
+		end
+
+		if data.circle then data.circle.Visible = false end
+	end
+
+	if isPlayer then
+		table.insert(data.connections, target.CharacterAdded:Connect(function(character)
+			if aimRecords[character] then removeAim(character) end
+			reset(character)
+		end))
+
+		table.insert(data.connections, target.CharacterRemoving:Connect(reset))
+		table.insert(data.connections, target:GetPropertyChangedSignal("Team"):Connect(reset))
+		table.insert(data.connections, target:GetPropertyChangedSignal("Neutral"):Connect(reset))
+	else
+		table.insert(data.connections, target.AncestryChanged:Connect(function()
+			if not target:IsDescendantOf(Workspace) then removeAim(target) end
+		end))
+
+		table.insert(data.connections, target:GetPropertyChangedSignal("Name"):Connect(function()
+			if data.circle then
+				data.circle:SetAttribute("TargetName", target.Name)
+			end
+			reset()
+		end))
+
+		table.insert(data.connections, target.ChildAdded:Connect(reset))
+		table.insert(data.connections, target.ChildRemoved:Connect(reset))
+	end
+end
+
+removeAim = function(target)
+	local data = aimRecords[target]
+	if not data then return end
+
+	if state.target == target then Aim.clear() end
+
+	Exposure.forget(Aim.targetCharacter(target))
+	Exposure.forget(data.solutionCharacter)
+
+	for _, connection in ipairs(data.connections) do
+		connection:Disconnect()
+	end
+
+	if data.circle then data.circle:Destroy() end
+	aimRecords[target] = nil
+end
+
+connect(Players.PlayerAdded, watchAim)
+connect(Players.PlayerRemoving, removeAim)
+
+for _, target in ipairs(Players:GetPlayers()) do
+	watchAim(target)
+end
+
+connect(Workspace.DescendantAdded, function(descendant)
+	if state.targetNPCs and descendant:IsA("Humanoid") then
+		local model = descendant.Parent
+		task.defer(function()
+			if not stopped and model and model:IsDescendantOf(Workspace) then
+				watchAim(model)
+			end
+		end)
+	end
+end)
+
+local scanGeneration = 0
+
+function Aim.scanNPCs()
+	scanGeneration += 1
+	local generation = scanGeneration
+
+	task.spawn(function()
+		local stack, processed = {Workspace}, 0
+
+		while #stack > 0
+			and not stopped
+			and state.targetNPCs
+			and generation == scanGeneration do
+
+			local object = table.remove(stack)
+
+			if object.Parent or object == Workspace then
+				for _, child in ipairs(object:GetChildren()) do
+					if child:IsA("Humanoid") then
+						watchAim(child.Parent)
+					elseif not child:IsA("BasePart") then
+						table.insert(stack, child)
+					end
+				end
+			end
+
+			processed += 1
+			if processed % 150 == 0 then task.wait() end
+		end
+	end)
+end
+
+connect(LocalPlayer.CharacterRemoving, function()
+	if state.hardLocked then Aim.resetZoom() else Aim.clear() end
+end)
+
+connect(LocalPlayer.CharacterAdded, function(character)
+	if aimRecords[character] then removeAim(character) end
+	if state.hardLocked then Aim.resetZoom() else Aim.clear() end
+end)
+
+connect(LocalPlayer:GetPropertyChangedSignal("Team"), function()
+	Aim.clear()
+end)
+
+connect(LocalPlayer:GetPropertyChangedSignal("Neutral"), function()
+	Aim.clear()
+end)
+
+local function ensureCircle(target, data)
+	if data.circle and data.circle.Parent == screenGui then return end
+
+	data.circle = make("Frame", {
+		Name = "TargetCircle_" .. data.id,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Visible = false,
+		ZIndex = 1,
+	}, screenGui)
+
+	make("UICorner", {
+		CornerRadius = UDim.new(1, 0),
+	}, data.circle)
+
+	data.circle:SetAttribute("TargetName", target.Name)
+	data.circle:SetAttribute("TargetKind", Aim.isPlayer(target) and "Player" or "Dummy")
+
+	data.stroke = stroke(data.circle, state.circleColor, state.circleThickness)
+	data.stroke.Transparency = state.circleTransparency
+end
+
+function Aim.updateZoom(camera, dt)
+	if zoom.camera and zoom.camera ~= camera then Aim.resetZoom() end
+
+	if not state.freeZoom and (not state.precision or not state.target) then
+		Aim.resetZoom()
+		return
+	end
+
+	local elapsed = zoom.pressedAt and os.clock() - zoom.pressedAt or 0
+
+	if elapsed >= 0.2 then
+		if not zoom.camera then
+			zoom.camera = camera
+			zoom.original = camera.FieldOfView
+			zoom.value = camera.FieldOfView
+		end
+
+		zoom.value = math.max(
+			math.min(20, zoom.original),
+			zoom.value - state.zoomRate * math.min(dt, 0.1, elapsed - 0.2)
+		)
+	end
+
+	if zoom.camera then
+		camera.FieldOfView = zoom.value
+	end
+end
+
+connect(UserInputService.InputBegan, function(input, processed)
+	if not state.device then return end
+
+	if state.capture then
+		if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+
+		if input.KeyCode == Enum.KeyCode.Escape then
+			state.capture = nil
+			UI.showAdvanced()
+			return
+		end
+
+		local other = state.capture == "selectKey"
+			and state.zoomKey or state.selectKey
+
+		if input.KeyCode == other or input.KeyCode == Enum.KeyCode.Unknown then
+			if UI.captureButton then
+				UI.captureButton.Text = "Choose a different key"
+			end
+			return
+		end
+
+		state[state.capture] = input.KeyCode
+		state.capture = nil
+		state.selectPress = nil
+		Aim.resetZoom()
+		UI.showAdvanced()
+		return
+	end
+
+	if processed or UserInputService:GetFocusedTextBox() or dialog.Visible then
+		return
+	end
+
+	if input.KeyCode == state.selectKey then
+		Aim.beginSelect(false, input)
+	elseif input.KeyCode == state.zoomKey then
+		zoom.pressedAt = os.clock()
+	elseif input.KeyCode == Enum.KeyCode.U then
+		Aim.setPrecision(not state.precision)
+	elseif input.KeyCode == Enum.KeyCode.P then
+		state.autoPredict = not state.autoPredict
+		if not state.autoPredict then
+			state.lead = state.savedLead
+			UI.predictSlider.SetValue(state.lead, true)
+		end
+	elseif input.KeyCode == Enum.KeyCode.Z then
+		state.snap = not state.snap
+	elseif input.KeyCode == Enum.KeyCode.H then
+		state.aimPart = state.aimPart == "Torso" and "Head" or "Torso"
+		Aim.clear()
+	end
+end)
+
+connect(UserInputService.InputEnded, function(input)
+	local press = state.selectPress
+
+	if press and (
+		(press.fromButton and input == press.pointer)
+			or (not press.fromButton and input.KeyCode == state.selectKey)
+		) then
+		Aim.endSelect()
+	end
+
+	if input.KeyCode == state.zoomKey then
+		if zoom.pressedAt
+			and os.clock() - zoom.pressedAt < 0.2
+			and zoom.camera then
+			Aim.resetZoom()
+		end
+		zoom.pressedAt = nil
+	end
+end)
+
+connect(UserInputService.TextBoxFocused, function()
+	state.selectPress = nil
+	if not state.hardLocked then Aim.clear() end
+end)
+
+connect(UserInputService.WindowFocusReleased, function()
+	state.focused = false
+	state.capture = nil
+	state.selectPress = nil
+	if state.hardLocked then Aim.resetZoom() else Aim.clear() end
+end)
+
+connect(UserInputService.WindowFocused, function()
+	state.focused = true
+end)
+
+connect(Workspace:GetPropertyChangedSignal("CurrentCamera"), function()
+	Aim.resetZoom()
+	UI.fit()
+end)
+
+-- Optimized scheduler:
+-- camera interpolation: render rate
+-- target validation: 20 Hz
+-- acquisition searches: 12.5 Hz
+-- circle projection: 30 Hz
+-- background exposure: staggered at 10 Hz
+-- settings repaint: 5 Hz, skipped when minimized
+
+local lastViewport = Vector2.zero
+local nextLogic, nextPick, nextCircles, nextPaint, nextExposure = 0, 0, 0, 0, 0
+local aimPart, aimOffset, aimTarget, canAim
+local visibleRecords, exposureCursor = {}, 0
+
+-- LEVEL CAMERA MATH BEGIN
+-- Solve yaw/pitch without composing rotations that introduce camera roll.
+function Aim.uprightPose(position, point, localRay)
+    local delta = point-position
+    if delta.Magnitude < 0.0001 then return nil end
+    local direction = delta.Unit
+    local ray = localRay.Unit
+    local span = math.sqrt(ray.Y*ray.Y + ray.Z*ray.Z)
+    if span < 0.0001 then return nil end
+    local pitch = math.asin(math.clamp(direction.Y/span,-1,1)) - math.atan2(ray.Y,-ray.Z)
+    pitch = math.clamp(pitch,-math.pi/2+0.001,math.pi/2-0.001)
+    local pitchedZ = math.sin(pitch)*ray.Y + math.cos(pitch)*ray.Z
+    local yaw = math.atan2(ray.X,-pitchedZ) - math.atan2(direction.X,-direction.Z)
+    return CFrame.new(position)*CFrame.Angles(0,yaw,0)*CFrame.Angles(pitch,0,0)
+end
+function Aim.levelCamera(frame)
+    local look = frame.LookVector
+    local pitch = math.asin(math.clamp(look.Y,-0.9999995,0.9999995))
+    local yaw = math.atan2(-look.X,-look.Z)
+    return CFrame.new(frame.Position)*CFrame.Angles(0,yaw,0)*CFrame.Angles(pitch,0,0)
+end
+-- LEVEL CAMERA MATH END
+
+function Aim.updateEscapeIntent(camera)
+    if not state.target or state.hardLocked or not state.auto then return end
+    if UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default
+        or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+        state.escapeMotion = (state.escapeMotion or Vector2.zero) + UserInputService:GetMouseDelta()
     else
-        txtUser.BackgroundColor3 = Color3.fromRGB(50, 25, 25)
+        state.escapeMotion = Aim.cursor(camera) - (state.escapePointer or Aim.cursor(camera))
     end
-end)
+end
+function Aim.outsideExit(target, camera, cursor)
+    local center,radius = Aim.circleInfo(target,camera)
+    if not center then return true end
+    local exitRadius = radius*state.escapeStrength
+    if state.fpsOverride then
+        -- The camera moves the target under the cursor in FPS mode. Count the
+        -- player's own mouse movement so that camera correction cannot trap it.
+        return (state.escapeMotion or Vector2.zero).Magnitude > exitRadius
+    end
+    return (cursor-center).Magnitude > exitRadius
+end
+function Aim.applyCamera(camera, dt, finalPass)
+    if not canAim or not state.precision or not state.focused or not aimPart
+        or not aimPart.Parent or aimTarget ~= state.target then return false end
+    local root = positionPart(Aim.targetCharacter(aimTarget)) or aimPart
+    local velocity = root.AssemblyLinearVelocity
+    local lead = state.autoPredict and math.clamp(Vector2.new(velocity.X,velocity.Z).Magnitude/120,0,0.5) or state.lead
+    if state.autoPredict then state.lead=lead end
+    local point = aimPart.CFrame:PointToWorldSpace(aimOffset) + velocity*lead
+    local rotating = state.auto and not state.hardLocked and not state.fpsOverride
+        and (UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default
+            or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2))
+        and UserInputService:GetMouseDelta().Magnitude > 0.05
+    if rotating then return false end
+    local anchor = camera.ViewportSize*0.5
+    if state.fpsOverride and not state.hardLocked then
+        anchor = Aim.cursor(camera)
+    elseif state.auto and state.anchor then
+        anchor = state.anchor*camera.ViewportSize
+    end
+    local ray = camera:ViewportPointToRay(anchor.X,anchor.Y)
+    local localDirection = camera.CFrame:VectorToObjectSpace(ray.Direction)
+    local desired = Aim.uprightPose(camera.CFrame.Position,point,localDirection)
+    if not desired then return false end
+    local frame = ((finalPass and state.fpsOverride) or state.snap) and desired
+        or camera.CFrame:Lerp(desired,1-math.exp(-14*math.min(dt,0.1)))
+    camera.CFrame = Aim.levelCamera(frame)
+    return true
+end
 
---------------------------------------------------------------------
--- AIMBOT LOOP (closest target wins)
---------------------------------------------------------------------
+local function renderAim(dt)
+	if stopped then return end
 
-local function startAimbot()
-    if aimConnection then return end
+	local camera = Workspace.CurrentCamera
+	if not camera then return end
 
-    aimConnection = RunService.RenderStepped:Connect(function()
-        if not aimbotEnabled then return end
+	if camera.ViewportSize ~= lastViewport then
+		lastViewport = camera.ViewportSize
+		UI.fit()
+	end
 
-        local candidates = getTargetPlayers(txtUser.Text)
-        if #candidates == 0 then return end
+	if state.minimized and dialog.Visible then
+		dialog.Visible = false
+		state.capture = nil
+	end
 
-        local myChar = localPlayer.Character
-        local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
-        if not myHRP then return end
+	if not state.device then return end
 
-        local closestHRP = nil
-        local closestDist = math.huge
+	local now = os.clock()
+	Aim.updateHold(now, camera)
+    Aim.updateEscapeIntent(camera)
+	Aim.updateZoom(camera, dt)
 
-        for _, plr in ipairs(candidates) do
-            if plr.Character then
-                local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
-                if hrp then
-                    local dist = (hrp.Position - myHRP.Position).Magnitude
-                    if dist < closestDist then
-                        closestDist = dist
-                        closestHRP = hrp
-                    end
+	if now >= nextLogic then
+		nextLogic = now + 0.05
+
+		local cursor = Aim.cursor(camera)
+		local gate = Aim.gate()
+		local interacting = UserInputService:GetFocusedTextBox() ~= nil
+			or dialog.Visible
+			or Aim.overUI(cursor)
+
+		if state.hardLocked and state.target and not Aim.allowed(state.target) then
+			Aim.clear()
+		end
+
+		canAim = gate and state.precision
+			and (not interacting or state.hardLocked)
+
+		if not gate or not state.precision then
+			if state.target and not (state.hardLocked and state.precision) then
+				Aim.clear()
+			end
+		elseif interacting then
+			if state.auto and state.target and not state.hardLocked then
+				Aim.clear()
+			end
+		elseif state.hardLocked then
+			-- The latched target does not switch or release on circle exits.
+		elseif state.selectPress
+			and state.selectPress.target == state.target
+			and state.target then
+			-- Keep an existing target steady while the hold timer runs.
+		elseif state.auto and state.armed then
+			if state.target then
+                if Aim.outsideExit(state.target,camera,cursor) then
+                    local escaped=state.target
+                    Aim.clear()
+                    if state.fpsOverride then state.escapedTarget=escaped end
                 end
-            end
-        end
+			end
 
-        if closestHRP then
-            camera.CFrame = CFrame.new(camera.CFrame.Position, closestHRP.Position)
-        end
-    end)
+			if now >= nextPick then
+				nextPick = now + 0.08
+				Aim.remainingScans = 2
+				local candidate = Aim.pick(camera, cursor)
+
+				if candidate and candidate ~= state.target then
+					Aim.acquire(candidate, cursor, camera)
+				end
+			end
+		elseif not state.manual and state.target then
+			Aim.clear()
+		end
+
+		aimPart, aimOffset, aimTarget = nil, nil, nil
+
+		if canAim and state.target then
+			local part, _, offset = Aim.solution(state.target)
+
+			if part and offset and not (state.allowCovered or state.hardLocked) then
+				local clear = Exposure.ray(
+					part,
+					part.CFrame:PointToWorldSpace(offset),
+					Exposure.origin()
+				)
+
+				if not clear then
+					part, _, offset = Aim.solution(state.target, true)
+				end
+			end
+
+			if part and offset then
+				aimPart, aimOffset, aimTarget = part, offset, state.target
+			elseif not state.hardLocked then
+				Aim.clear()
+			end
+		end
+	end
+
+    if not Aim.applyCamera(camera,dt,false) and state.autoPredict and not state.target then state.lead=0 end
+
+	if now >= nextCircles then
+		nextCircles = now + 1 / 30
+		table.clear(visibleRecords)
+
+		local gate = Aim.gate()
+
+		for target, data in pairs(aimRecords) do
+			local center, radius, character
+
+			if gate then
+				center, radius, character = Aim.circleInfo(target, camera)
+			end
+
+			if center then
+				ensureCircle(target, data)
+				data.visibleCharacter = character
+				table.insert(visibleRecords, data)
+
+				assign(data.circle, "Position", UDim2.fromOffset(
+					math.round(center.X), math.round(center.Y)
+					))
+				assign(data.circle, "Size", UDim2.fromOffset(radius * 2, radius * 2))
+				assign(data.circle, "Visible", true)
+
+				assign(
+					data.stroke, "Color",
+					data.exposed and state.circleExposedColor or state.circleColor
+				)
+				assign(data.stroke, "Thickness", state.circleThickness)
+				assign(data.stroke, "Transparency", state.circleTransparency)
+			elseif data.circle then
+				assign(data.circle, "Visible", false)
+			end
+		end
+	end
+
+	if now >= nextExposure then
+		nextExposure = now + 0.10
+		local count = #visibleRecords
+
+		for _ = 1, math.min(3, count) do
+			exposureCursor = exposureCursor % count + 1
+			local data = visibleRecords[exposureCursor]
+
+			if data.visibleCharacter and data.visibleCharacter.Parent then
+				data.exposed = Exposure.fraction(data.visibleCharacter) > 0
+			end
+		end
+	end
+
+	if now >= nextPaint then
+		nextPaint = now + 0.20
+
+		if not state.minimized then
+			for index = #painters, 1, -1 do
+				if painters[index]() == false then
+					table.remove(painters, index)
+				end
+			end
+
+			UI.predictSlider.SetValue(state.lead, true)
+
+			local actionText
+			if state.hardLocked then
+				actionText = "RELEASE HARD LOCK  [" .. state.selectKey.Name .. "]"
+			elseif state.auto then
+				actionText = (
+					state.armed and "DISARM  [" or "ARM  ["
+				) .. state.selectKey.Name .. "]  •  hold = hard lock"
+			else
+				actionText = "SELECT  [" .. state.selectKey.Name .. "]  •  hold = hard lock"
+			end
+			assign(UI.selectAction, "Text", actionText)
+		end
+
+		setAttribute(screenGui, "AimTarget", state.target and state.target.Name or "")
+		setAttribute(
+			screenGui, "AimPart",
+			aimPart and aimTarget == state.target and aimPart.Name or ""
+		)
+		setAttribute(screenGui, "AutoArmed", state.armed)
+		setAttribute(screenGui, "HardLocked", state.hardLocked)
+        setAttribute(screenGui,"FPSOverride",state.fpsOverride)
+        setAttribute(screenGui,"EscapeStrength",state.escapeStrength)
+		setAttribute(screenGui, "PrecisionEnabled", state.precision)
+		setAttribute(screenGui, "PredictLead", state.lead)
+
+		local message
+
+		if UI.noticeUntil and now < UI.noticeUntil then
+			message = UI.notice
+		elseif not state.precision then
+			message = "Precision Lock is OFF  •  ESP works independently"
+		elseif not state.focused then
+			message = "Click back into the game to resume."
+		elseif state.equippedOnly and not Aim.equipped() then
+			message = "Equip a Tool to show circles and aim."
+		elseif not Exposure.origin() then
+			message = "Waiting for your living character."
+		elseif state.hardLocked and state.target then
+			message = "HARD LOCK  @" .. state.target.Name
+				.. "  •  " .. (aimPart and "tracking" or "waiting for character")
+				.. "  •  tap " .. state.selectKey.Name .. " to release"
+		elseif state.target then
+			message = "TARGET  @" .. state.target.Name
+				.. "  •  " .. (aimPart and aimPart.Name or "paused")
+				.. string.format("  •  %.3fs", state.lead)
+		elseif not state.targetAll and not state.targetTeams and not state.targetNPCs then
+			message = "Enable Target All, Target Teams, or Target NPCs."
+		elseif state.auto then
+			message = state.armed
+				and "AUTO ARMED  •  Enter a target circle; leave to release."
+				or "AUTO READY  •  Tap " .. state.selectKey.Name .. " to arm."
+		elseif state.manual then
+			message = "MANUAL READY  •  Tap " .. state.selectKey.Name .. " inside a circle."
+		else
+			message = "Choose Manual Select or Auto Select."
+		end
+
+		assign(status, "Text", message)
+	end
 end
 
---------------------------------------------------------------------
--- TOGGLE AIMBOT
---------------------------------------------------------------------
+RunService:BindToRenderStep(
+	bindName, Enum.RenderPriority.Camera.Value + 1, renderAim
+)
 
-local function toggleAimbot()
-    aimbotEnabled = not aimbotEnabled
-    btnToggle.Text = "Aimbot: " .. (aimbotEnabled and "ON" or "OFF")
-    btnToggle.BackgroundColor3 = aimbotEnabled and Color3.fromRGB(0, 70, 0) or Color3.fromRGB(70, 0, 0)
-
-    if aimbotEnabled then
-        startAimbot()
-    else
-        if aimConnection then
-            aimConnection:Disconnect()
-            aimConnection = nil
-        end
-    end
-end
-
-btnToggle.MouseButton1Click:Connect(toggleAimbot)
-
---------------------------------------------------------------------
--- KEYBINDS
--- Q = focus textbox
--- Enter = unfocus
--- X = toggle aimbot
---------------------------------------------------------------------
-
-UserInput.InputBegan:Connect(function(input, gp)
-    if gp then return end
-
-    if input.KeyCode == Enum.KeyCode.Q then
-        txtUser:CaptureFocus()
-    end
-
-    if input.KeyCode == Enum.KeyCode.Return or input.KeyCode == Enum.KeyCode.KeypadEnter then
-        if txtUser:IsFocused() then
-            txtUser:ReleaseFocus()
-        end
-    end
-
-    if input.KeyCode == Enum.KeyCode.X then
-        toggleAimbot()
+RunService:BindToRenderStep(lateBindName,Enum.RenderPriority.Last.Value-1,function(dt)
+    if not stopped and state.fpsOverride then
+        local camera=Workspace.CurrentCamera
+        if camera then Aim.applyCamera(camera,dt,true) end
     end
 end)
+
+table.insert(cleanupTasks, function()
+	RunService:UnbindFromRenderStep(bindName)
+    RunService:UnbindFromRenderStep(lateBindName)
+	Aim.resetZoom()
+
+	local targets = {}
+	for target in pairs(aimRecords) do
+		table.insert(targets, target)
+	end
+	for _, target in ipairs(targets) do
+		removeAim(target)
+	end
+end)
+
+-- ESP: player highlights, repaired name tags, and last-known waypoints.
+
+do
+	local records = {}
+	local UPDATE_INTERVAL = 0.15
+	local MAX_VISIBILITY_CHECKS = 2
+	local cachedText, cachedNames = nil, {}
+
+	local function specificNames()
+		local text = UI.specificNamesBox.Text
+		if text == cachedText then return cachedNames end
+
+		cachedText = text
+		cachedNames = parseNames(text)
+		return cachedNames
+	end
+
+	local function isSpecific(target)
+		local username = target.Name:lower()
+		for _, name in ipairs(specificNames()) do
+			if username:find(name, 1, true) then return true end
+		end
+		return false
+	end
+
+	local function teamColor(target)
+		return target.Team and target.Team.TeamColor.Color or WHITE
+	end
+
+	local function hideVisuals(data)
+		if data.Highlight then
+			data.Highlight:Destroy()
+			data.Highlight = nil
+		end
+		if data.Billboard then
+			assign(data.Billboard, "Enabled", false)
+			assign(data.Billboard, "Adornee", nil)
+		end
+	end
+
+	local function ensureVisuals(target, data)
+		if not data.Highlight or data.Highlight.Parent ~= effectsFolder then
+			if data.Highlight then data.Highlight:Destroy() end
+
+			data.Highlight = make("Highlight", {
+				Name = "RuntimeHighlight_" .. target.UserId,
+				Enabled = false,
+				DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
+			}, effectsFolder)
+		end
+
+		local valid = data.Billboard
+			and data.Billboard.Parent == PlayerGui
+			and data.NameLabel
+			and data.NameLabel.Parent == data.Billboard
+			and data.Stroke
+			and data.Stroke.Parent == data.NameLabel
+
+		if not valid then
+			if data.Billboard then data.Billboard:Destroy() end
+
+			data.Billboard = make("BillboardGui", {
+				Name = "RuntimeNameTag_" .. target.UserId,
+				Size = UDim2.fromOffset(240, 44),
+				AlwaysOnTop = true,
+				MaxDistance = math.huge,
+				StudsOffsetWorldSpace = Vector3.new(0, 3, 0),
+				Enabled = false,
+				ResetOnSpawn = false,
+			}, PlayerGui)
+
+			data.NameLabel = make("TextLabel", {
+				Name = "NameLabel",
+				Size = UDim2.fromScale(1, 1),
+				BackgroundTransparency = 1,
+				Text = target.Name,
+				Font = Enum.Font.GothamBold,
+				TextSize = 18,
+				TextColor3 = WHITE,
+				TextStrokeTransparency = 1,
+				TextWrapped = false,
+			}, data.Billboard)
+
+			data.Stroke = make("UIStroke", {
+				ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual,
+				Color = BLACK,
+				Thickness = 1,
+				Transparency = 0,
+			}, data.NameLabel)
+		end
+	end
+
+	local function updateVisuals(target, data)
+		if not data.Wanted or not data.Available then
+			hideVisuals(data)
+			return
+		end
+
+		local character = data.Character
+		local anchor = partNamed(character, "Head") or data.Part
+
+		if not anchor or not anchor:IsDescendantOf(Workspace) then
+			hideVisuals(data)
+			return
+		end
+
+		ensureVisuals(target, data)
+
+		local fillColor, outlineColor = WHITE, BLACK
+		local fillAlpha, outlineAlpha = 1, 1
+
+		if esp.all then
+			fillColor = Color3.fromRGB(0, 255, 0)
+			outlineColor = fillColor
+			fillAlpha = UI.allTransparency.GetValue()
+			outlineAlpha = fillAlpha
+		elseif data.TeamVisible then
+			fillColor = teamColor(target)
+			outlineColor = fillColor
+			fillAlpha = UI.teamTransparency.GetValue()
+			outlineAlpha = fillAlpha
+		end
+
+		local exposure = data.Visibility
+		setAttribute(data.Billboard, "Exposure", exposure)
+
+		if exposure >= 1 then
+			fillColor = fillColor:Lerp(WHITE, 0.23)
+			outlineColor = outlineColor:Lerp(WHITE, 0.23)
+			if fillAlpha < 1 then fillAlpha = math.max(0, fillAlpha - 0.07) end
+			if outlineAlpha < 1 then outlineAlpha = math.max(0, outlineAlpha - 0.04) end
+		elseif exposure > 0 then
+			fillColor = fillColor:Lerp(BLACK, 0.18)
+			outlineColor = outlineColor:Lerp(BLACK, 0.18)
+			if fillAlpha < 1 then fillAlpha = math.min(1, fillAlpha + 0.16) end
+			if outlineAlpha < 1 then outlineAlpha = math.min(1, outlineAlpha + 0.12) end
+		else
+			fillColor = fillColor:Lerp(BLACK, 0.52)
+			outlineColor = outlineColor:Lerp(BLACK, 0.52)
+			if fillAlpha < 1 then fillAlpha = math.min(1, fillAlpha + 0.38) end
+			if outlineAlpha < 1 then outlineAlpha = math.min(1, outlineAlpha + 0.34) end
+		end
+
+		if data.Specific then
+			outlineColor = YELLOW
+			outlineAlpha = UI.specificTransparency.GetValue()
+		end
+
+		assign(data.Highlight, "Adornee", character)
+		assign(data.Highlight, "FillColor", fillColor)
+		assign(data.Highlight, "OutlineColor", outlineColor)
+		assign(data.Highlight, "FillTransparency", fillAlpha)
+		assign(data.Highlight, "OutlineTransparency", outlineAlpha)
+		assign(data.Highlight, "Enabled", true)
+
+		local size = UI.nameSize.GetValue()
+
+		assign(data.Billboard, "Size", UDim2.fromOffset(
+			math.max(220, #target.Name * size * 0.8 + 28), size + 18
+			))
+		assign(data.Billboard, "Adornee", anchor)
+		assign(data.Billboard, "StudsOffsetWorldSpace", Vector3.new(
+			0, anchor.Name == "Head" and 2 or 3.5, 0
+			))
+		assign(data.Billboard, "Enabled", true)
+
+		assign(data.NameLabel, "Text", target.Name)
+		assign(data.NameLabel, "TextSize", size)
+		assign(data.NameLabel, "Visible", true)
+		assign(data.NameLabel, "TextColor3", teamColor(target))
+		assign(data.NameLabel, "TextStrokeTransparency", 1)
+
+		if data.Specific then
+			assign(data.NameLabel, "TextTransparency", 0)
+			assign(data.Stroke, "Color", YELLOW)
+			assign(data.Stroke, "Thickness", 1.5)
+			assign(data.Stroke, "Transparency", UI.specificTransparency.GetValue())
+		else
+			assign(data.NameLabel, "TextTransparency",
+				exposure == 0 and 0.45 or (exposure < 1 and 0.18 or 0))
+			assign(data.Stroke, "Color", BLACK)
+			assign(data.Stroke, "Thickness", 1)
+			assign(data.Stroke, "Transparency", 0)
+		end
+	end
+
+	local function resetCharacter(data, character)
+		hideVisuals(data)
+		data.Character = character
+		data.Part = nil
+		data.Position = nil
+		data.SeenAt = nil
+		data.Available = false
+		data.Visibility = 0
+		if data.Marker then data.Marker.Visible = false end
+	end
+
+	local function watchPlayer(target)
+		if target == LocalPlayer or records[target] then return end
+
+		local data = {
+			Character = nil,
+			RemovingCharacter = nil,
+			Available = false,
+			Visibility = 0,
+			Specific = false,
+			Wanted = false,
+			Connections = {},
+		}
+		records[target] = data
+
+		table.insert(data.Connections, target.CharacterAdded:Connect(function(character)
+			if stopped or records[target] ~= data then return end
+			data.RemovingCharacter = nil
+			resetCharacter(data, character)
+		end))
+
+		table.insert(data.Connections, target.CharacterRemoving:Connect(function(character)
+			if records[target] ~= data then return end
+			data.RemovingCharacter = character
+			if data.Character == character then resetCharacter(data, nil) end
+		end))
+
+		if target.Character then resetCharacter(data, target.Character) end
+	end
+
+	local function removePlayer(target)
+		local data = records[target]
+		if not data then return end
+
+		for _, connection in ipairs(data.Connections) do
+			connection:Disconnect()
+		end
+
+		hideVisuals(data)
+		if data.Billboard then data.Billboard:Destroy() end
+		if data.Marker then data.Marker:Destroy() end
+		records[target] = nil
+	end
+
+	local function samplePlayer(target, data, now)
+		local character = target.Character
+
+		if character == data.RemovingCharacter then character = nil end
+
+		if character and character ~= data.Character then
+			data.RemovingCharacter = nil
+			resetCharacter(data, character)
+		end
+
+		data.Available = false
+		data.Part = nil
+
+		if character and character:IsDescendantOf(Workspace) then
+			local humanoid = character:FindFirstChildOfClass("Humanoid")
+
+			if humanoid and humanoid.Health <= 0 then
+				data.Position = nil
+				data.SeenAt = nil
+			else
+				local part = positionPart(character)
+				if part then
+					data.Part = part
+					data.Position = part.Position
+					data.SeenAt = now
+					data.Available = true
+				end
+			end
+		end
+
+		data.Specific = esp.specific and isSpecific(target)
+
+		local sameTeam = LocalPlayer.Team ~= nil
+			and target.Team == LocalPlayer.Team
+
+		data.TeamVisible = esp.team
+			and not (esp.hideTeam and sameTeam)
+
+		data.Wanted = esp.all or data.TeamVisible or data.Specific
+	end
+
+	connect(Players.PlayerAdded, watchPlayer)
+	connect(Players.PlayerRemoving, removePlayer)
+
+	for _, target in ipairs(Players:GetPlayers()) do
+		watchPlayer(target)
+	end
+
+	local function ensureMarker(data)
+		if data.Marker and data.Marker.Parent == screenGui then return end
+		if data.Marker then data.Marker:Destroy() end
+
+		data.Marker = make("Frame", {
+			Name = "SpecificTargetWaypoint",
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Size = UDim2.fromOffset(36, 36),
+			BackgroundTransparency = 1,
+			Visible = false,
+			ZIndex = 2,
+		}, screenGui)
+
+		data.Arrow = make("TextLabel", {
+			Size = UDim2.fromScale(1, 1),
+			BackgroundTransparency = 1,
+			Text = "▲",
+			TextColor3 = YELLOW,
+			TextStrokeColor3 = BLACK,
+			TextStrokeTransparency = 0.15,
+			Font = Enum.Font.GothamBold,
+			TextSize = 32,
+			ZIndex = 2,
+		}, data.Marker)
+
+		data.MarkerText = make("TextLabel", {
+			AnchorPoint = Vector2.new(0.5, 0),
+			Position = UDim2.new(0.5, 0, 1, 2),
+			Size = UDim2.fromOffset(220, 54),
+			BackgroundTransparency = 1,
+			TextColor3 = YELLOW,
+			TextStrokeColor3 = BLACK,
+			TextStrokeTransparency = 0.15,
+			Font = Enum.Font.GothamBold,
+			TextSize = 12,
+			TextWrapped = true,
+			TextYAlignment = Enum.TextYAlignment.Top,
+			ZIndex = 2,
+		}, data.Marker)
+	end
+
+	local markerClock, markersWereEnabled = 0, false
+
+	connect(RunService.RenderStepped, function(dt)
+		if stopped then return end
+
+		if not esp.specific then
+			if markersWereEnabled then
+				for _, data in pairs(records) do
+					if data.Marker then data.Marker.Visible = false end
+				end
+			end
+			markersWereEnabled = false
+			return
+		end
+
+		markersWereEnabled = true
+		markerClock += dt
+		if markerClock < 1 / 30 then return end
+		markerClock = 0
+
+		local camera = Workspace.CurrentCamera
+		if not camera then return end
+
+		local viewport = camera.ViewportSize
+		if viewport.X < 1 or viewport.Y < 1 then return end
+
+		local ownPart = positionPart(LocalPlayer.Character)
+		local distanceOrigin = ownPart and ownPart.Position or camera.CFrame.Position
+		local now = os.clock()
+
+		for target, data in pairs(records) do
+			if not data.Specific or not data.Position then
+				if data.Marker then data.Marker.Visible = false end
+				continue
+			end
+
+			ensureMarker(data)
+
+			local available = data.Available
+				and data.Character == target.Character
+				and data.Part ~= nil
+				and data.Part:IsDescendantOf(Workspace)
+
+			local position = available and data.Part.Position or data.Position
+			local center = viewport * 0.5
+			local relative = camera.CFrame:PointToObjectSpace(position)
+			local projected, onScreen = camera:WorldToViewportPoint(position)
+			local behind = relative.Z >= 0
+
+			local direction
+			if behind then
+				direction = Vector2.new(relative.X, -relative.Y)
+			else
+				direction = Vector2.new(projected.X, projected.Y) - center
+			end
+
+			if direction.Magnitude < 0.001 then
+				direction = behind and Vector2.new(0, 1) or Vector2.new(0, -1)
+			else
+				direction = direction.Unit
+			end
+
+			local halfWidth = math.max(10, center.X - 120)
+			local halfHeight = math.max(10, center.Y - 90)
+
+			local edgeDistance = math.min(
+				halfWidth / math.max(math.abs(direction.X), 0.0001),
+				halfHeight / math.max(math.abs(direction.Y), 0.0001)
+			)
+
+			local screenPosition = center + direction * edgeDistance
+			local rotation = math.deg(math.atan2(direction.Y, direction.X)) + 90
+
+			if onScreen and not behind then
+				screenPosition = Vector2.new(
+					math.clamp(projected.X, center.X - halfWidth, center.X + halfWidth),
+					math.clamp(projected.Y - 36, center.Y - halfHeight, center.Y + halfHeight)
+				)
+				rotation = 180
+			end
+
+			local distance = (position - distanceOrigin).Magnitude
+			local description
+
+			if available then
+				description = behind and "Behind camera" or "Replicated position"
+			else
+				description = string.format(
+					"Last known: %ds ago%s",
+					math.floor(now - (data.SeenAt or now)),
+					behind and " • Behind" or ""
+				)
+			end
+
+			assign(data.Marker, "Position",
+				UDim2.fromOffset(screenPosition.X, screenPosition.Y))
+			assign(data.Arrow, "Rotation", rotation)
+			assign(data.Arrow, "TextTransparency", available and 0 or 0.2)
+			assign(data.MarkerText, "Text", string.format(
+				"@%s • %s%.0f studs\n%s",
+				target.Name,
+				available and "" or "~",
+				distance,
+				description
+				))
+			assign(data.Marker, "Visible", true)
+		end
+	end)
+
+	local updateClock, visibilityCursor = 0, 0
+
+	connect(RunService.Heartbeat, function(dt)
+		if stopped then return end
+
+		updateClock += dt
+		if updateClock < UPDATE_INTERVAL then return end
+		updateClock = 0
+
+		local now = os.clock()
+		local candidates = {}
+		local matched, unavailable, lastKnown = 0, 0, 0
+
+		for target, data in pairs(records) do
+			samplePlayer(target, data, now)
+
+			if data.Wanted and data.Available then
+				table.insert(candidates, data)
+			end
+
+			if data.Specific then
+				matched += 1
+				if not data.Position then
+					unavailable += 1
+				elseif not data.Available then
+					lastKnown += 1
+				end
+			end
+		end
+
+		local count = #candidates
+
+		if count > 0 then
+			for _ = 1, math.min(MAX_VISIBILITY_CHECKS, count) do
+				visibilityCursor = visibilityCursor % count + 1
+				local data = candidates[visibilityCursor]
+				data.Visibility = Exposure.fraction(data.Character)
+			end
+		else
+			visibilityCursor = 0
+		end
+
+		for target, data in pairs(records) do
+			updateVisuals(target, data)
+		end
+
+		local message
+
+		if not esp.specific then
+			message = "Enable Specific outline to show target waypoints."
+		elseif #specificNames() == 0 then
+			message = "Enter one or more target usernames above."
+		elseif matched == 0 then
+			message = "No matching players in this server."
+		else
+			message = string.format(
+				"Targets: %d | Last known: %d | Position unavailable: %d",
+				matched, lastKnown, unavailable
+			)
+		end
+
+		assign(UI.targetStatus, "Text", message)
+	end)
+
+	table.insert(cleanupTasks, function()
+		local targets = {}
+		for target in pairs(records) do
+			table.insert(targets, target)
+		end
+		for _, target in ipairs(targets) do
+			removePlayer(target)
+		end
+	end)
+end
+
+-- Unified cleanup.
+
+local function shutdown(destroyGui, destroyScript)
+	if stopped then return end
+	stopped = true
+
+	for _, connection in ipairs(connections) do
+		connection:Disconnect()
+	end
+	table.clear(connections)
+
+	for _, connection in ipairs(dialogConnections) do
+		connection:Disconnect()
+	end
+	table.clear(dialogConnections)
+
+	for _, cleanup in ipairs(cleanupTasks) do
+		cleanup()
+	end
+
+	effectsFolder:Destroy()
+
+	if destroyGui then
+		screenGui:Destroy()
+	end
+
+	if destroyScript then
+		task.defer(function()
+			if script and script.Parent then script:Destroy() end
+		end)
+	end
+end
+
+connect(closeButton.Activated, function()
+	shutdown(true, true)
+end)
+
+connect(cleanupEvent.Event, function()
+	shutdown(true, true)
+end)
+
+connect(screenGui.Destroying, function()
+	shutdown(false, true)
+end)
+
+connect(script.Destroying, function()
+	shutdown(true, false)
+end)
+
+screenGui:SetAttribute("AimTarget", "")
+screenGui:SetAttribute("AimPart", "")
+screenGui:SetAttribute("AutoArmed", false)
+screenGui:SetAttribute("HardLocked", false)
+screenGui:SetAttribute("PrecisionEnabled", false)
+screenGui:SetAttribute("PredictLead", state.lead)
+
+-- END OF SCRIPT
+
